@@ -53,12 +53,16 @@ function Get-ExternalExtensionProbeTab {
 }
 function Read-ExternalMailRequest {
  param($Request,[string]$Profile,$Key)
- $credential=$null;$browserUsed=$false;$authConfirmed=$false;$operationStage='SESSION_CHECK'
+ $credential=$null;$credentialError='';$browserUsed=$false;$authConfirmed=$false;$operationStage='SESSION_CHECK'
  try {
   $filter=ConvertTo-MailCollectionFilter $Request.collection
   $count=[int]$Request.count
   if($count -lt 1 -or $count -gt 1000){throw 'MAIL_COUNT_INVALID'}
-  if($null -ne $Request.sealedCredential){$credential=Unprotect-BridgeCredential $Key $Request.sealedCredential $Request.requestId}
+  # 내부 PC가 예전 연결 키로 잠근 로그인 정보는 풀 수 없습니다. 이미 로그인된 탭이 있으면 그대로 진행하고,
+  # 로그인이 꼭 필요할 때만 알립니다. 응답에 넣는 새 키로 내부가 다시 맞춥니다.
+  if($null -ne $Request.sealedCredential){try{$credential=Unprotect-BridgeCredential $Key $Request.sealedCredential $Request.requestId}catch{if($_.Exception.Message -cmatch '^CREDENTIAL_[A-Z_]+$'){throw};$credentialError='CREDENTIAL_KEY_MISMATCH'}}
+  # 내부 PC가 이미 가진 메일 번호: 본문을 다시 읽거나 보내지 않습니다.
+  $known=@{};foreach($uid in @($Request.have)){if([string]$uid -cmatch '^\d{6,15}$' -and $known.Count -lt 1000){$known[[string]$uid]=$true}}
   # 확장프로그램이 사용자의 웹메일 탭에서 로그인된 상태를 확인하면 그 탭을 프로브로 씁니다.
   # 확장이 없거나, 탭이 없거나, 로그인 상태가 아니면 기존 Edge 원격 디버깅 방식으로 계속합니다.
   $probeTab=Get-ExternalExtensionProbeTab (Split-Path -Parent $Profile)
@@ -88,7 +92,7 @@ function Read-ExternalMailRequest {
     Set-OperationStep 'BIOMETRIC_WAIT' 300
     $tabs=@(Get-LoggedInWebmailTab $Profile)
    }
-  }else{throw 'LOGIN_REQUIRED'}
+  }else{if($credentialError){throw $credentialError};throw 'LOGIN_REQUIRED'}
   }
   Set-OperationStep 'INBOX_SELECT' 45
   $operationStage='INBOX_SELECT'
@@ -101,15 +105,22 @@ function Read-ExternalMailRequest {
   if($null -ne $keep.result.value -and [string]$keep.result.value.code -cmatch '^[A-Z][A-Z0-9_]+$'){throw [string]$keep.result.value.code}
   [void](Select-ReceivedInbox $tabs[0])
   $operationStage='MAIL_READ'
-  $collection=Read-PagedInboxMails $tabs[0] $count $filter
+  $collection=Read-PagedInboxMails $tabs[0] $count $filter $known
   $mails=@($collection.mails);$failures=@($collection.failures)
+  $incremental=($known.Count -gt 0);$order=@($collection.order)
+  if($incremental-and$mails.Count-eq0-and$failures.Count-eq0-and$order.Count-ge1){
+   # 새 메일이 없습니다. 순서만 보내면 내부 PC가 가진 메일로 목록을 다시 만듭니다.
+   return @{schemaVersion=4;kind='mail-result';authenticated=$true;requestId=$Request.requestId;createdAt=[DateTime]::UtcNow.ToString('o');status='success';mails=@();failedMails=@();attemptedCount=0;collection=$filter;dateLimitReached=($collection.dateLimitReached-eq$true);incremental=$true;order=$order}
+  }
   if($mails.Count-eq0-and$failures.Count-eq0-and$filter.mode-eq'range'){return @{schemaVersion=4;kind='mail-result';authenticated=$true;requestId=$Request.requestId;createdAt=[DateTime]::UtcNow.ToString('o');status='success';mails=@();failedMails=@();emptyRange=$true;collection=$filter;attemptedCount=0}}
   if($mails.Count -lt 1){
    $first=if($failures.Count){$failures[0].code}else{'NOT_ENOUGH_MAIL_ROWS'}
    return @{schemaVersion=4;kind='mail-result';authenticated=$authConfirmed;requestId=$Request.requestId;createdAt=[DateTime]::UtcNow.ToString('o');status='failed';mails=@();failedMails=$failures;attemptedCount=$collection.attempted;error=@{code=$first;message=(Get-MailFailureMessage $first);stage=$first;details=@{operationStage=$operationStage}}}
   }
   $status=if($failures.Count){'partial'}else{'success'}
-  return @{schemaVersion=4;kind='mail-result';authenticated=$authConfirmed;requestId=$Request.requestId;createdAt=[DateTime]::UtcNow.ToString('o');status=$status;mails=$mails;failedMails=$failures;attemptedCount=$collection.attempted;collection=$filter;dateLimitReached=($collection.dateLimitReached-eq$true)}
+  $reply=@{schemaVersion=4;kind='mail-result';authenticated=$authConfirmed;requestId=$Request.requestId;createdAt=[DateTime]::UtcNow.ToString('o');status=$status;mails=$mails;failedMails=$failures;attemptedCount=$collection.attempted;collection=$filter;dateLimitReached=($collection.dateLimitReached-eq$true)}
+  if($incremental){$reply.incremental=$true;$reply.order=$order}
+  return $reply
 
  }catch{
   Assert-MailOperationContinue

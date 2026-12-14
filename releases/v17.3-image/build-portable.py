@@ -3,7 +3,7 @@ from pathlib import Path
 import argparse,hashlib,json,os,struct,subprocess,tempfile,zipfile
 ROOT=Path(__file__).resolve().parent
 DIST=ROOT/'dist'
-NAME='EX메일-익스플로러-포터블-v17.3-이미지5'
+NAME='EX메일-익스플로러-포터블-v17.3-이미지6'
 TOP='EX메일 익스플로러 포터블'
 def main():
     parser=argparse.ArgumentParser();parser.add_argument('--zig',default=os.environ.get('ZIG','zig'));args=parser.parse_args()

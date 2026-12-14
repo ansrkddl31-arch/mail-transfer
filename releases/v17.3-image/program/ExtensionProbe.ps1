@@ -7,7 +7,7 @@
 
 $script:ExMailExtensionId='kalnndifkmdlmjgjbfahbhoaecjogjhk'
 $script:ExMailExtensionProtocol=1
-# 확장프로그램이 이 시간 안에 응답했을 때만 연결된 것으로 봅니다(웹메일 탭이 4초마다 깨웁니다).
+# 확장프로그램이 이 시간 안에 응답했을 때만 연결된 것으로 봅니다(웹메일 탭이 2초마다 깨웁니다).
 $script:ExMailExtensionFreshSeconds=20
 
 function Get-ExtensionProbeDirectory {
@@ -133,7 +133,7 @@ function Invoke-ExtensionProbe {
    }
    if([DateTime]::UtcNow -ge $pickupDeadline -and (Test-Path -LiteralPath $job)){throw 'EXTENSION_NOT_RESPONDING'}
    if([DateTime]::UtcNow -ge $deadline){throw 'EXTENSION_PROBE_TIMEOUT'}
-   Start-Sleep -Milliseconds 150
+   Start-Sleep -Milliseconds 50
   }
  }finally{
   foreach($path in @($job,$taken,$result)){try{if(Test-Path -LiteralPath $path){[IO.File]::Delete($path)}}catch{}}

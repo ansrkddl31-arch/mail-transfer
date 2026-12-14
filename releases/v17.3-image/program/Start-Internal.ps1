@@ -6,7 +6,54 @@ $bridgeLibraryMode=$LibraryOnly
 . (Join-Path $PSScriptRoot 'Collector.ps1') -LibraryOnly
 $LibraryOnly=$bridgeLibraryMode
 function New-InternalBridgeState {
- return @{collectAfterConnect=$false;connectionResetPending=$false;connectionResetAt=[DateTime]::MinValue;connectionResetId='';connectionResetReconnect=$false;collectionFilter=(Get-DefaultMailCollectionFilter);activeFilter=(Get-DefaultMailCollectionFilter);aiPreferences=(Get-DefaultMailAiPreferences);publicXml=$null;keyRequestId=$null;lastKeyAt=[DateTime]::MinValue;pendingId=$null;pendingAt=[DateTime]::MinValue;status='로그인하고 불러오기를 누르면 연결 준비부터 메일 수집까지 진행합니다.';busy=$false;loginNeeded=$false;loginError='';sessionReady=$false;mails=@();failedMails=@();seen=@{};inbox='';configurationFile='';configured=$true;transferReady=$true;updatedAt=$null;connecting=$false;connectionAttempted=$false;monitorStatus='waiting';release='internal-v17.3';activeCount=100;attachments=@{};attachmentDataDirectory='';transferConfiguration='';sendQueue=(New-Object 'System.Collections.Generic.Queue[object]');activeSend=$null;sending=$false;lastCount=100}
+ return @{collectAfterConnect=$false;connectionResetPending=$false;connectionResetAt=[DateTime]::MinValue;connectionResetId='';connectionResetReconnect=$false;collectionFilter=(Get-DefaultMailCollectionFilter);activeFilter=(Get-DefaultMailCollectionFilter);aiPreferences=(Get-DefaultMailAiPreferences);publicXml=$null;keyRequestId=$null;lastKeyAt=[DateTime]::MinValue;pendingId=$null;pendingAt=[DateTime]::MinValue;status='로그인하고 불러오기를 누르면 연결 준비부터 메일 수집까지 진행합니다.';busy=$false;loginNeeded=$false;loginError='';sessionReady=$false;mails=@();failedMails=@();seen=@{};inbox='';configurationFile='';configured=$true;transferReady=$true;updatedAt=$null;connecting=$false;connectionAttempted=$false;monitorStatus='waiting';release='internal-v17.3';activeCount=100;attachments=@{};attachmentDataDirectory='';transferConfiguration='';sendQueue=(New-Object 'System.Collections.Generic.Queue[object]');activeSend=$null;sending=$false;lastCount=100;inboxSkip=@{};syncDeferred=@{};syncSeenIds=@();cacheRequestId='';resultAiSignature='';pendingAiSignature=''}
+}
+# 외부 PC의 연결 키(공개키)를 보관합니다. 앱을 다시 켤 때마다 연결 준비 왕복을 반복하지 않기 위한 것입니다.
+function Set-InternalPublicKey {
+ param($State,[string]$Xml)
+ $State.publicXml=$(if([string]::IsNullOrEmpty($Xml)){$null}else{$Xml})
+ if($null -ne $State.publicXml){
+  # 키가 없어 미뤄 둔 자동 동기화 묶음을 다시 확인합니다.
+  foreach($name in @($State.syncDeferred.Keys)){$State.inboxSkip.Remove($name)};$State.syncDeferred.Clear()
+ }
+ $directory=[string]$State.attachmentDataDirectory
+ if([string]::IsNullOrEmpty($directory)){return}
+ $path=Join-Path $directory 'external-public-key.json'
+ try{
+  if($null -ne $State.publicXml){Write-BridgeJson $path @{schemaVersion=1;publicXml=$State.publicXml}}
+  elseif(Test-Path -LiteralPath $path){[IO.File]::Delete($path)}
+ }catch{}
+}
+function Read-InternalPublicKey {
+ param([string]$Directory)
+ try{
+  $saved=Read-BridgeJson (Join-Path $Directory 'external-public-key.json') 16384
+  if($saved.schemaVersion -eq 1 -and (Test-BridgePublicKeyXml ([string]$saved.publicXml))){return [string]$saved.publicXml}
+ }catch{}
+ return $null
+}
+function Get-MailAiSignature {
+ param($Preferences)
+ if($null -eq $Preferences -or $Preferences.enabled -ne $true){return 'off'}
+ return ('on|'+[string]$Preferences.provider+'|'+[string]$Preferences.extractSchedule+'|'+[string]$Preferences.maxCount)
+}
+# 이미 받은 메일 번호. 외부 PC는 이 메일의 본문을 다시 읽거나 보내지 않아 수집과 전송이 짧아집니다.
+# AI 설정이 바뀌었거나 요약이 없는 메일은 넣지 않아 외부에서 새로 처리하게 합니다.
+function Get-InternalKnownMailIds {
+ param($State,$Ai)
+ $signature=Get-MailAiSignature $Ai
+ if([string]$State.resultAiSignature -cne $signature){return @()}
+ $ids=New-Object 'Collections.Generic.List[string]';$seen=@{}
+ foreach($mail in @($State.mails)){
+  if($null -eq $mail){continue}
+  $uid=[string]$mail.sourceUid
+  if($uid -cnotmatch '^\d{6,15}$' -or $seen.ContainsKey($uid)){continue}
+  if($mail.subject -isnot [string] -or $mail.body -isnot [string]){continue}
+  if($signature -ne 'off' -and [string]$mail.ai.status -ne 'success'){continue}
+  $seen[$uid]=$true;$ids.Add($uid)
+  if($ids.Count -ge 1000){break}
+ }
+ return @($ids.ToArray())
 }
 function Add-InternalBridgeSend {
  # Queue a written request file for the screen sender; never drive the mouse from the HTTP thread.
@@ -58,7 +105,12 @@ function Submit-InternalBridgeRequest {
  }
  $id=[Guid]::NewGuid().ToString('N')
  $packet=@{schemaVersion=4;kind='mail-request';requestId=$id;createdAt=[DateTime]::UtcNow.ToString('o');count=$Count}
- if($Action-ne'connect'){$packet.ai=ConvertTo-MailAiPreferences $State.aiPreferences;$packet.collection=ConvertTo-MailCollectionFilter $State.collectionFilter;$State.activeFilter=$packet.collection}
+ if($Action-ne'connect'){
+  $packet.ai=ConvertTo-MailAiPreferences $State.aiPreferences;$packet.collection=ConvertTo-MailCollectionFilter $State.collectionFilter;$State.activeFilter=$packet.collection
+  $State.pendingAiSignature=Get-MailAiSignature $packet.ai
+  $have=@(Get-InternalKnownMailIds $State $packet.ai)
+  if($have.Count -gt 0){$packet.have=$have}
+ }
  if($Action -eq 'connect'){$packet.kind='key-request'}
  elseif($Action -eq 'login'){
   if([string]::IsNullOrEmpty($State.publicXml)){throw 'EXTERNAL_KEY_NOT_READY'}
@@ -79,16 +131,16 @@ function Update-InternalBridgeInbox {
  else{
   try{Get-Item -LiteralPath $Folder -ErrorAction Stop|Out-Null;$State.monitorStatus='watching'}catch{$State.monitorStatus='folder-unreadable'}
  }
- foreach($entry in @(Read-BridgeInbox $Folder)){
+ foreach($entry in @(Read-BridgeInbox $Folder $State.inboxSkip)){
   $packet=$entry.Packet;$id=[string]$packet.requestId
-  if($State.seen.ContainsKey($entry.File.FullName)){continue}
+  if($State.seen.ContainsKey($entry.File.FullName)){$State.inboxSkip[$entry.File.FullName]=Get-BridgeInboxSignature $entry.File;continue}
   if($packet.kind -eq 'public-key' -and $id -ceq $State.keyRequestId){
    $keyAccepted=$false
    try{
     if($packet.publicXml -match '<(?:D|P|Q|DP|DQ|InverseQ)>'){throw 'PUBLIC_KEY_REQUIRED'}
     $rsa=New-BridgeKey
     try{$rsa.FromXmlString([string]$packet.publicXml);if($rsa.KeySize -lt 2048){throw 'PUBLIC_KEY_TOO_SMALL'}}finally{$rsa.Dispose()}
-    $keyAccepted=$true;$State.publicXml=[string]$packet.publicXml;Add-BridgeExchangeCleanup $DataDirectory $Folder 'Internal' $id $entry.File.FullName;$State.status='외부 연결 준비가 됐습니다.'
+    $keyAccepted=$true;Set-InternalPublicKey $State ([string]$packet.publicXml);Add-BridgeExchangeCleanup $DataDirectory $Folder 'Internal' $id $entry.File.FullName;$State.status='외부 연결 준비가 됐습니다.'
    }catch{$State.status='외부 연결 키를 확인하지 못했습니다. 로그인하고 불러오기를 다시 누르세요.'}
    $State.connecting=$false;$State.keyRequestId=$null
    $State.seen[$entry.File.FullName]=$true
@@ -103,12 +155,25 @@ function Update-InternalBridgeInbox {
    $State.seen[$entry.File.FullName]=$true;Add-BridgeExchangeCleanup $DataDirectory $Folder 'Internal' $id $entry.File.FullName
   }
   elseif($packet.kind -eq 'mail-result' -and $id -ceq $State.pendingId){
-   if($packet.status -in @('success','partial') -and (@($packet.mails).Count -ge 1-or($packet.status-eq'success'-and$packet.emptyRange-eq$true)) -and @($packet.mails).Count -le 1000){
+   # 외부 PC가 응답에 넣어 준 연결 키로 보관 중인 키를 맞춥니다(외부 키가 바뀐 경우 포함).
+   if($packet.publicXml -is [string] -and $packet.publicXml -cne [string]$State.publicXml -and (Test-BridgePublicKeyXml $packet.publicXml)){Set-InternalPublicKey $State $packet.publicXml}
+   $incremental=($packet.incremental -eq $true -and @($packet.order).Count -ge 1)
+   if($packet.status -in @('success','partial') -and (@($packet.mails).Count -ge 1-or($packet.status-eq'success'-and$packet.emptyRange-eq$true)-or$incremental) -and @($packet.mails).Count -le 1000){
     $valid=$true
     foreach($mail in @($packet.mails)){if($mail.subject -isnot [string] -or $mail.body -isnot [string]){$valid=$false}}
     if(-not $valid){continue}
-    $State.failedMails=@($packet.failedMails|Where-Object{$null-ne$_});$State.mails=@($packet.mails);$State.updatedAt=[DateTime]::Now.ToString('yyyy-MM-dd HH:mm');$State.status=('메일 {0}건을 가져왔습니다.' -f $State.mails.Count);$State.loginNeeded=$false
-    if($packet.status -eq 'partial'){$State.status=('메일 {0}건을 가져왔습니다. {1}건은 가져오지 못했습니다.' -f $State.mails.Count,$State.failedMails.Count)}
+    $State.failedMails=@($packet.failedMails|Where-Object{$null-ne$_});$freshNote=''
+    if($incremental){
+     # 외부 PC는 새 메일만 보냈습니다. 이미 가진 메일과 받은편지함 순서대로 합칩니다.
+     $joined=Join-MailLists $State.mails $packet.mails $packet.order
+     $State.mails=@($joined.mails);$freshNote=(' (새 메일 {0}건)' -f @($packet.mails).Count)
+     $State.resultAiSignature=$(if($joined.missing -gt 0){''}else{[string]$State.pendingAiSignature})
+     $packet.mails=@($State.mails);$packet.incremental=$false
+    }else{$State.mails=@($packet.mails);$State.resultAiSignature=[string]$State.pendingAiSignature}
+    $State.cacheRequestId=$id
+    $packet|Add-Member -NotePropertyName aiSignature -NotePropertyValue ([string]$State.resultAiSignature) -Force
+    $State.updatedAt=[DateTime]::Now.ToString('yyyy-MM-dd HH:mm');$State.status=('메일 {0}건을 가져왔습니다.' -f $State.mails.Count)+$freshNote;$State.loginNeeded=$false
+    if($packet.status -eq 'partial'){$State.status=('메일 {0}건을 가져왔습니다{2}. {1}건은 가져오지 못했습니다.' -f $State.mails.Count,$State.failedMails.Count,$freshNote)}
     if($packet.status -eq 'partial'){$State.loginNeeded=@($State.failedMails|Where-Object{(Test-BridgeLoginRequiredCode ([string]$_.code))}).Count-gt0}
     if($packet.emptyRange-eq$true){$State.status='선택한 기간에 해당하는 메일이 없습니다.'}
     elseif($packet.dateLimitReached-eq$true){$State.status+=' 기간 내 최대 수집 개수에 도달했습니다. 필요하면 개수를 늘리세요.'}
@@ -122,6 +187,18 @@ function Update-InternalBridgeInbox {
    Add-BridgeExchangeCleanup $DataDirectory $Folder 'Internal' $id $entry.File.FullName
    $State.busy=$false;$State.seen[$entry.File.FullName]=$true
   }
+  elseif($packet.kind -eq 'mail-sync'){
+   # 외부 PC가 미리 보낸 새 메일(자동 동기화). 보관 중인 연결 키로 서명을 확인한 묶음만 받습니다.
+   $name=$entry.File.FullName
+   if([string]::IsNullOrEmpty($State.publicXml)){$State.syncDeferred[$name]=$true;$State.inboxSkip[$name]=Get-BridgeInboxSignature $entry.File;continue}
+   try{[void](Merge-InternalSyncPacket $State $packet $DataDirectory)}
+   catch{
+    if(-not($State.busy -or $State.sending -or $State.connecting)){$State.status='자동 동기화로 온 메일 묶음을 확인하지 못해 받지 않았습니다. 로그인하고 불러오기를 한 번 실행하면 다시 맞춥니다.'}
+   }
+   $State.seen[$name]=$true;$State.inboxSkip[$name]=Get-BridgeInboxSignature $entry.File
+   Add-BridgeExchangeCleanup $DataDirectory $Folder 'Internal' $id $name
+  }
+  else{$State.inboxSkip[$entry.File.FullName]=Get-BridgeInboxSignature $entry.File} # 이 PC가 기다리는 응답이 아님: 다시 읽지 않습니다.
  }
  # The reply may arrive before the sender finishes observing its own completion.
  if($State.collectAfterConnect -and $State.publicXml -and -not$State.sending -and -not$State.connecting -and -not$State.busy){
@@ -148,7 +225,7 @@ function Start-InternalConnectionReset {
  if($state.connectionResetPending){throw 'CONNECTION_RESET_IN_PROGRESS'}
  $state.connectionResetPending=$true;$state.connectionResetId=$OperationId;$state.connectionResetAt=[DateTime]::UtcNow;$state.connectionResetReconnect=$Reconnect
  # Invalidate replies immediately, so a response arriving while the sender stops is ignored.
- $state.collectAfterConnect=$false;$state.pendingId=$null;$state.keyRequestId=$null;$state.publicXml=$null;$state.loginNeeded=$false;$state.loginError='';$state.sessionReady=$false
+ $state.collectAfterConnect=$false;$state.pendingId=$null;$state.keyRequestId=$null;Set-InternalPublicKey $state '';$state.loginNeeded=$false;$state.loginError='';$state.sessionReady=$false
  $state.sendQueue.Clear();$state.connectionAttempted=$true
  $state.status='연결 초기화 중입니다. 이 PC의 전송을 중지하고 있습니다.'
  if($null-ne$state.activeSend){
@@ -213,7 +290,7 @@ function Save-InternalBridgeSettings {
  $pathChanged=-not[string]::Equals([string]$State.inbox,$full,[StringComparison]::OrdinalIgnoreCase)
  try{Write-BridgeJson $State.configurationFile @{role='Internal';inbox=$full;port=$ListenPort;count=$Count;folderConfirmed=$true}}catch{throw 'SETTINGS_SAVE_FAILED'}
  $State.inbox=$full;$State.configured=$true;$State.lastCount=$Count
- if($pathChanged){$State.collectAfterConnect=$false;$State.publicXml=$null;$State.keyRequestId=$null;$State.connecting=$false;$State.connectionAttempted=$false}
+ if($pathChanged){$State.collectAfterConnect=$false;Set-InternalPublicKey $State '';$State.inboxSkip.Clear();$State.keyRequestId=$null;$State.connecting=$false;$State.connectionAttempted=$false}
  $State.monitorStatus='watching'
  if(-not $State.transferReady){$State.status='수신 폴더를 저장했습니다. 자료교환 연결 준비가 필요합니다.'}
  else{$State.status=('설정을 저장했습니다. 다시 불러오기는 {0}건을 요청합니다.' -f $Count)}

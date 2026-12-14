@@ -4,7 +4,7 @@
 
 설치 HTML·자동설치 BAT·프로그램 ZIP·소스 ZIP은 `releases/v17.3-image/dist/`에 있습니다. 빌드는 `python releases/v17.3-image/build.py`를 사용하세요. 과거 배포본과 복원 기록은 보존합니다.
 
-**설치 없는 포터블판**도 제공합니다. `releases/v17.3-image/dist/EX메일-익스플로러-포터블-v17.3-이미지5.zip` 전체를 압축 해제하고 `EX메일 실행.exe`를 실행하세요. 설정·메일은 포터블 폴더에 저장하며 설치·시작프로그램 등록은 하지 않습니다. [포터블 사용방법](releases/v17.3-image/portable/사용방법.txt)을 확인하세요.
+**설치 없는 포터블판**도 제공합니다. `releases/v17.3-image/dist/EX메일-익스플로러-포터블-v17.3-이미지6.zip` 전체를 압축 해제하고 `EX메일 실행.exe`를 실행하세요. 설정·메일은 포터블 폴더에 저장하며 설치·시작프로그램 등록은 하지 않습니다. [포터블 사용방법](releases/v17.3-image/portable/사용방법.txt)을 확인하세요.
 
 ## v18.2-r1 복원 기록
 

@@ -19,7 +19,7 @@ function Get-DefaultInbox { param([string]$Role) if($Role -eq 'External'){'C:\FT
 
 # ---- External role: one worker process per request; UI reflects its JSON status ----
 function New-ExternalBridgeState {
- return @{role='External';inbox='';stateDir='';config='';seen=@{};active=$null;status='외부 수집 대기 중입니다. 내부 PC에서 요청이 오면 자동으로 처리합니다.';phase='idle';lastResult='';lastAt=$null;transferReady=$false;configured=$true;monitorStatus='waiting';operationTrace=$null;release='bridge-v17.3';inputLocked=$false;operationPhase='';collectionStatus='not-started';collectedCount=0;failedCount=0;collectionError='';sendStage='';sendError='';browserStartupPending=$false;browserStatus='waiting';browserCode='';browserStartupProcess=$null;browserStartedAt=[DateTime]::MinValue}
+ return @{role='External';inbox='';stateDir='';config='';seen=@{};active=$null;status='외부 수집 대기 중입니다. 내부 PC에서 요청이 오면 자동으로 처리합니다.';phase='idle';lastResult='';lastAt=$null;transferReady=$false;configured=$true;monitorStatus='waiting';operationTrace=$null;release='bridge-v17.3';inputLocked=$false;operationPhase='';collectionStatus='not-started';collectedCount=0;failedCount=0;collectionError='';sendStage='';sendError='';browserStartupPending=$false;browserStatus='waiting';browserCode='';browserStartupProcess=$null;browserStartedAt=[DateTime]::MinValue;sync=$null;syncSettingsAt=[DateTime]::MinValue;syncNextAt=[DateTime]::MinValue;syncCheckedAt=[DateTime]::MinValue;syncDecision='disabled';syncSuspended=$false;syncFailures=0;syncLastAt=[DateTime]::MinValue;syncLastCode='';syncLastCount=0;heartbeatAt=[DateTime]::MinValue}
 }
 function Start-ExternalWebmailWindow {
  param($State)
@@ -85,6 +85,7 @@ function Update-ExternalBridge {
    if($null -ne $status -and $status.phase -eq 'done'){$State.lastResult=[string]$status.status;$State.lastAt=(Get-Date).ToString('yyyy-MM-dd HH:mm')}
    elseif($State.active.stopRequested){$State.lastResult='작업을 중지하고 입력 제한을 해제했습니다. 전송 여부를 확인한 뒤 다시 요청하세요.';$State.lastAt=(Get-Date).ToString('yyyy-MM-dd HH:mm')}
    else{$State.lastResult='처리가 끝나기 전에 작업이 종료됐습니다.';$State.lastAt=(Get-Date).ToString('yyyy-MM-dd HH:mm')}
+   if($State.active.sync){Complete-ExternalSync $State $State.active $status}
    $State.inputLocked=$false;$State.operationPhase='';$State.seen[$State.active.requestId]=$true;$State.active=$null;$State.phase='idle';$State.status='외부 수집 대기 중입니다. 내부 PC에서 요청이 오면 자동으로 처리합니다.'
   }
   return
@@ -103,6 +104,8 @@ function Update-ExternalBridge {
   $State.phase='working';$State.status='내부 요청을 받았습니다. 처리 중입니다.'
   break
  }
+ # 내부 요청이 없을 때만 자동 동기화(새 메일 미리 보내기)를 검토합니다.
+ if($null -eq $State.active){Update-ExternalSync $State}
 }
 function Get-ExternalPublicState {
  param($State)
@@ -141,7 +144,10 @@ function Set-BridgeRole {
   $state.transferReady=Test-BridgeTransferReady $state.transferConfiguration
   if(-not $state.transferReady){$state.status='자료교환 이미지 모듈을 확인하지 못했습니다. 새 설치 파일을 다시 실행하세요.'}
   $cache=Join-Path $stateDir 'last-mail-result.json'
-  if(Test-Path -LiteralPath $cache){try{$cached=Read-BridgeJson $cache;$state.mails=@($cached.mails);$state.failedMails=@($cached.failedMails|Where-Object{$null-ne$_});$state.updatedAt=(Get-Item -LiteralPath $cache).LastWriteTime.ToString('yyyy-MM-dd HH:mm')}catch{}}
+  if(Test-Path -LiteralPath $cache){try{$cached=Read-BridgeJson $cache;$state.mails=@($cached.mails);$state.failedMails=@($cached.failedMails|Where-Object{$null-ne$_});$state.updatedAt=(Get-Item -LiteralPath $cache).LastWriteTime.ToString('yyyy-MM-dd HH:mm');$state.cacheRequestId=[string]$cached.requestId;$state.resultAiSignature=[string]$cached.aiSignature}catch{}}
+  # 보관해 둔 외부 연결 키와 자동 동기화 수신 기록을 불러옵니다.
+  $state.publicXml=Read-InternalPublicKey $stateDir
+  $state.syncSeenIds=@(Read-InternalSyncSeen $stateDir)
   $App.internal=$state;$App.external=$null;$App.stateDir=$stateDir
  }else{
   $state=New-ExternalBridgeState
@@ -215,10 +221,16 @@ function Handle-ExtensionBridgeRequest {
    Write-ExtensionReply $Stream 200 @{app='exmail';protocol=$script:ExMailExtensionProtocol;role=$App.role;setupActive=[bool]$App.setupActive}
   }elseif($route -ceq 'POST /api/ext/probe/poll'){
    if($App.role -ne 'External'){Write-ExtensionReply $Stream 200 @{role=$App.role;job=$null};return}
-   Write-ExtensionHeartbeat $App.stateDir ($body|ConvertFrom-Json)
+   $report=$body|ConvertFrom-Json;$now=[DateTime]::UtcNow
+   # 수집 중에는 확장프로그램이 0.3초마다 묻습니다. 연결 기록 파일은 2초에 한 번만 씁니다.
+   if(($now-$App.external.heartbeatAt).TotalSeconds -ge 2 -or $report.mailTab.mainframe -ne $App.external.heartbeatMainframe){
+    Write-ExtensionHeartbeat $App.stateDir $report;$App.external.heartbeatAt=$now;$App.external.heartbeatMainframe=$report.mailTab.mainframe
+   }
+   Set-ExternalSyncSettings $App.external $report.sync $now
    # 앱 설정 중에는 작업을 내주지 않습니다(설정 시험이 화면을 사용).
    $job=if($App.setupActive){$null}else{Get-NextExtensionProbeJob $App.stateDir}
-   Write-ExtensionReply $Stream 200 @{role='External';job=$job}
+   # fast: 수집 작업이 진행 중이니 다음 작업을 바로 가져가라는 표시입니다.
+   Write-ExtensionReply $Stream 200 @{role='External';job=$job;fast=[bool]($null -ne $App.external.active);sync=(Get-ExternalSyncPublicState $App.external)}
   }elseif($route -ceq 'POST /api/ext/probe/result'){
    if($App.role -ne 'External'){throw 'ROLE_NOT_EXTERNAL'}
    Save-ExtensionProbeResult $App.stateDir $body
@@ -375,7 +387,7 @@ try{
   }
   if($app.setupActive){Start-Sleep -Milliseconds 50;continue}
   if($null -ne $app.internal){Update-InternalBridgeSends $app.internal}
-  if(([DateTime]::UtcNow-$lastPoll).TotalSeconds -ge 1){
+  if(([DateTime]::UtcNow-$lastPoll).TotalSeconds -ge 0.5){
    $lastPoll=[DateTime]::UtcNow
    if($app.role -eq 'External'){Invoke-BridgeExchangeCleanup $app.stateDir $app.external.inbox 'External'}
    elseif($app.role -eq 'Internal' -and -not $app.internal.sending -and $null -eq $app.internal.activeSend){Invoke-BridgeExchangeCleanup $app.stateDir $app.internal.inbox 'Internal'}

@@ -2,7 +2,7 @@
 import hashlib,json,os,pathlib,re,subprocess,tempfile,time,urllib.request,zipfile
 ROOT=pathlib.Path(__file__).resolve().parent.parent
 PWSH=os.environ.get('PWSH','/tmp/exmail-pwsh/runtime/pwsh')
-PACKAGE=ROOT/'dist/EX메일-익스플로러-포터블-v17.3-이미지5.zip'
+PACKAGE=ROOT/'dist/EX메일-익스플로러-포터블-v17.3-이미지6.zip'
 def request(path='',body=None,token=None):
     data=None if body is None else json.dumps(body).encode()
     headers={} if token is None else {'Content-Type':'application/json','X-Mail-Transfer-Token':token,'Origin':'http://127.0.0.1:8765'}
@@ -32,7 +32,7 @@ with tempfile.TemporaryDirectory(prefix='exmail-portable-runtime-') as temp:
     process=None
     try:
         process=start();page=ready(process)
-        assert '앱 v17.3 · 이미지5' in page
+        assert '앱 v17.3 · 이미지6' in page
         state=json.loads(request('api/state'));assert state['role'] is None
         token=re.search(r"const token='([^']+)'",page)[1]
         assert not list((base/'data').rglob('MailTransfer-Request-*.txt'))

@@ -1,5 +1,5 @@
 // EX메일 연결 · 설정 화면
-const DEFAULTS = { port: 8765, rodiOrigins: [], maxChars: 12000, defaultCount: 5 };
+const DEFAULTS = { port: 8765, rodiOrigins: [], maxChars: 12000, defaultCount: 5, syncEnabled: false, syncInterval: 30, syncIdle: 3, syncCount: 20 };
 const $ = id => document.getElementById(id);
 const ROLE = { Internal: '내부 PC', External: '외부 PC' };
 const ERRORS = {
@@ -7,6 +7,29 @@ const ERRORS = {
   APP_TIMEOUT: '응답이 없습니다.',
   EXTENSION_NOT_ALLOWED: '앱이 이 확장프로그램을 허용하지 않습니다(앱 업데이트 필요).',
   APP_HTTP_404: '앱이 확장 연결을 지원하지 않는 버전입니다(앱 업데이트 필요).',
+};
+
+const SYNC_STATE = {
+  disabled: '꺼짐',
+  'extension-away': '확장프로그램 연결을 기다리는 중',
+  suspended: '멈춤 — 전송 실패가 반복됐거나 F4로 중지했습니다. 껐다가 다시 켜면 재개합니다.',
+  busy: '다른 요청을 처리하는 중',
+  'transfer-not-ready': '자료교환 전송 준비가 안 됨(앱 확인 필요)',
+  waiting: '다음 확인을 기다리는 중',
+  'webmail-tab-missing': '로그인된 메일 화면 탭이 필요합니다',
+  'not-paired': '내부 PC에서 메일을 한 번 불러온 뒤부터 시작합니다',
+  'screen-locked': '화면이 잠겨 있어 보내지 않음',
+  'pc-in-use': 'PC 사용 중 — 쉬는 동안 보냅니다',
+  start: '지금 시작합니다',
+  error: '상태를 확인하지 못했습니다',
+};
+const SYNC_RESULT = {
+  success: n => `새 메일 ${n}건을 내부로 보냄`,
+  SYNC_NOTHING_NEW: () => '새 메일 없음(보내지 않음)',
+  SYNC_POSTPONED_PC_IN_USE: () => 'PC 사용 중이라 미룸',
+  SYNC_POSTPONED_REQUEST_WAITING: () => '내부 PC 요청을 먼저 처리함',
+  SYNC_WEBMAIL_NOT_READY: () => '로그인된 메일 화면 탭을 찾지 못함',
+  USER_ABORTED: () => 'F4로 중지함',
 };
 
 function mark(el, ok, text) { el.textContent = text; el.className = ok ? 'ok' : 'bad'; }
@@ -25,6 +48,10 @@ async function load() {
   $('rodi-origins').value = (s.rodiOrigins || []).join('\n');
   $('default-count').value = s.defaultCount;
   $('max-chars').value = s.maxChars;
+  $('sync-enabled').checked = s.syncEnabled === true;
+  $('sync-interval').value = s.syncInterval;
+  $('sync-idle').value = s.syncIdle;
+  $('sync-count').value = s.syncCount;
 }
 
 async function refreshStatus() {
@@ -41,6 +68,16 @@ async function refreshStatus() {
   $('mail').textContent = st.mailTab ? '열린 메일 화면 탭 있음' : (st.mailPage ? '웹메일 탭이 메일 화면이 아님(로그인 필요?)' : '열린 웹메일 탭 없음');
   $('rodi').textContent = (st.rodiMatches && st.rodiMatches.length) ? st.rodiMatches.join(', ') : '설정된 로디 주소 없음';
   $('job').textContent = st.lastJob ? `${st.lastJob.op} · ${st.lastJob.ok ? '성공' : '실패 ' + st.lastJob.code}` : '-';
+  const sync = st.role === 'External' ? st.sync : null;
+  if (!sync) {
+    $('sync-state').textContent = st.role === 'Internal' ? '이 PC는 내부 PC입니다(외부 PC에서 설정).' : '메일 화면 탭이 열리면 표시됩니다.';
+    $('sync-last').textContent = '-';
+  } else {
+    const waiting = sync.decision === 'waiting' && sync.nextAt ? ` (${sync.nextAt} 이후)` : '';
+    $('sync-state').textContent = (SYNC_STATE[sync.decision] || sync.decision) + waiting;
+    const text = sync.lastCode ? (SYNC_RESULT[sync.lastCode] ? SYNC_RESULT[sync.lastCode](sync.lastCount) : '실패 ' + sync.lastCode) : '';
+    $('sync-last').textContent = text ? `${sync.lastAt} · ${text}` : '아직 없음';
+  }
 }
 
 async function save() {
@@ -55,7 +92,12 @@ async function save() {
       const granted = await chrome.permissions.request({ origins: origins.map(origin => origin + '/*') });
       if (!granted) throw new Error('로디 주소 접근 권한을 허용해야 패널을 띄울 수 있습니다.');
     }
-    await chrome.storage.local.set({ port, rodiOrigins: origins, defaultCount, maxChars });
+    const clamp = (id, low, high, fallback) => { const n = Math.round(Number($(id).value)); return n >= low && n <= high ? n : fallback; };
+    const syncEnabled = $('sync-enabled').checked;
+    const syncInterval = clamp('sync-interval', 5, 720, DEFAULTS.syncInterval);
+    const syncIdle = clamp('sync-idle', 1, 120, DEFAULTS.syncIdle);
+    const syncCount = clamp('sync-count', 1, 100, DEFAULTS.syncCount);
+    await chrome.storage.local.set({ port, rodiOrigins: origins, defaultCount, maxChars, syncEnabled, syncInterval, syncIdle, syncCount });
     const reply = await chrome.runtime.sendMessage({ type: 'sync-rodi' });
     if (!reply || !reply.ok) throw new Error('로디 패널 등록 실패: ' + (reply && reply.error));
     $('saved').textContent = '저장했습니다. 로디 화면을 새로고침하세요.';

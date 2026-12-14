@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "EX메일 연결",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "EX메일 익스플로러와 연결합니다. 외부 PC에서는 열려 있는 웹메일 탭으로 메일을 읽고, 내부 PC에서는 받은 메일을 로디 화면에 띄웁니다.",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAln7AbmuR40Jhaqm9QDJil79OshQ7DRfdOnSDCyjtqnlI/Jw6IIskDOG7h0q5sxS7WGlVGjy8zVbvlmscwsSR0nx3yHOi7nlSN6bFZC8zDaHe45FUa8bkiYGnPBdg7Y66F2VAVPIPc3lHNU+d7xM9vRxjNyKwrcfgm9TUb0DTERu0q6CyyD0RnzTp1fxPsHHg4uTc5DMPiviqeDgDeo5xQ9H5cxgGLLG/738CR1OPmJPZCEbgotvEGb1O5/y1eEbW2IK22D9RwCKV0Y3TGb+IpKH36QdshS2zFXvqHpN9qsvzCXKLoXo76uP3kxcFRpNeEDDg0wsjcL9UptqE/+tkSQIDAQAB",
   "minimum_chrome_version": "111",

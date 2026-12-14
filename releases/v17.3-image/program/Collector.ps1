@@ -98,6 +98,7 @@ function Get-MailFailureMessage {
         'WEBMAIL_LOGIN_REQUIRED' { return '외부 웹메일 로그인이 필요합니다.' }
         'AUTHENTICATED_MAIL_PAGE_REQUIRED' { return '로그인된 받은메일함 화면을 확인하지 못했습니다.' }
         'LOGIN_PAGE_REQUIRED' { return '외부 웹메일 로그인 화면을 확인하세요.' }
+        'CREDENTIAL_KEY_MISMATCH' { return '외부 PC의 연결 키가 바뀌어 새 키로 맞췄습니다. 아이디와 비밀번호를 다시 입력해 로그인하세요.' }
         'LOGIN_INVALID_CREDENTIALS' { return '아이디 또는 비밀번호가 틀렸습니다.' }
         'LOGIN_ACCOUNT_LOCKED' { return '웹메일 계정이 잠기거나 차단되었습니다.' }
         'WEBMAIL_DIALOG_REQUIRES_CONFIRMATION' { return '외부 웹메일에 직접 확인할 알림이 열려 있습니다. 외부 창의 내용을 확인하고 닫은 뒤 다시 불러오세요.' }
@@ -939,7 +940,8 @@ function Invoke-MailDirectRead {
  return (Invoke-EdgeCdp $Tab.webSocketDebuggerUrl 'Runtime.evaluate' @{expression=(Get-DirectMailExpression $MailCount -IdsOnly:$IdsOnly -MailIds $MailIds -DateFrom $DateFrom -DateTo $DateTo);returnByValue=$true;awaitPromise=$true} -TimeoutSeconds $TimeoutSeconds)
 }
 function Read-PagedInboxMails {
- param($Tab,[int]$MailCount,$Filter=$null)
+ # $KnownIds: 상대가 이미 가진 메일 번호. 이 메일은 본문을 다시 읽지 않고 순서(order)에만 넣습니다.
+ param($Tab,[int]$MailCount,$Filter=$null,$KnownIds=$null)
  Set-OperationStep 'INBOX_IDS' 190
  $reply=Invoke-MailDirectRead $Tab $MailCount -IdsOnly -DateFrom $(if($Filter.mode-eq'range'){$Filter.from}else{''}) -DateTo $(if($Filter.mode-eq'range'){$Filter.to}else{''}) -TimeoutSeconds 180
  $collection=$reply.result.value
@@ -950,13 +952,17 @@ function Read-PagedInboxMails {
  if(($ids.Count-lt1-and$Filter.mode-ne'range')-or$ids.Count-gt$MailCount){throw 'INBOX_MAIL_COUNT_NOT_REACHED'}
  $seen=@{}
  foreach($id in $ids){if([string]$id -cnotmatch '^\d{6,15}$' -or $seen.ContainsKey([string]$id)){throw 'MAIL_IDS_INVALID'};$seen[[string]$id]=$true}
+ $order=@($ids|ForEach-Object{[string]$_})
+ if($null -ne $KnownIds -and $KnownIds.Count -gt 0){$ids=@($ids|Where-Object{-not $KnownIds.ContainsKey([string]$_)})}
+ # 확장프로그램 탭은 한 번에 더 많이 읽습니다. 묶음이 실패하면 아래에서 한 건씩 다시 읽습니다.
+ $batchLimit=if(Test-ExtensionProbeTab $Tab){5}else{2}
  $mails=New-Object 'System.Collections.Generic.List[object]'
  $failures=New-Object 'System.Collections.Generic.List[object]'
  foreach($failure in @($collection.dateFailures|Where-Object{$null-ne$_})){$failures.Add($failure)}
  $mailSeen=@{};$fatalCode=''
  for($offset=0;$offset -lt $ids.Count;){
   Assert-MailOperationContinue
-  $batchSize=[Math]::Min(2,$ids.Count-$offset)
+  $batchSize=[Math]::Min($batchLimit,$ids.Count-$offset)
   $sources=@();$batchSessionCode=''
   if(-not$fatalCode){
    while($true){
@@ -1026,7 +1032,7 @@ function Read-PagedInboxMails {
   if($batchSessionCode-match'^(?:LOGIN_|WEBMAIL_LOGIN_|WEBMAIL_SESSION_)'){$fatalCode=$batchSessionCode}
   $offset+=$batchSize
  }
- return @{mails=@($mails.ToArray());failures=@($failures.ToArray());requested=$MailCount;attempted=$ids.Count;collected=$mails.Count;failed=$failures.Count;pagesRead=$collection.pagesRead;dateLimitReached=($collection.dateLimitReached-eq$true);unreadableDates=$collection.unreadableDates}
+ return @{mails=@($mails.ToArray());failures=@($failures.ToArray());requested=$MailCount;attempted=$ids.Count;collected=$mails.Count;failed=$failures.Count;pagesRead=$collection.pagesRead;dateLimitReached=($collection.dateLimitReached-eq$true);unreadableDates=$collection.unreadableDates;order=$order;omitted=($order.Count-$ids.Count)}
 }
 
 function Write-DirectMailPreview {

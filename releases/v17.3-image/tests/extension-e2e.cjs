@@ -34,6 +34,12 @@ const MAILS = {
 
 // 받은메일함은 최신 메일이 위(숫자 키는 Object.keys가 오름차순으로 돌려주므로 순서를 따로 둠).
 const ORDER = ['10000003', '10000002', '10000001'];
+// 수집 시간 측정용으로 예전 메일 9건을 더 둡니다(모두 12건).
+for (let n = 9; n >= 1; n--) {
+  const id = String(9000000 + n);
+  MAILS[id] = mime(id, '지난 메일 ' + n, '발신자' + n, 'Fri, 11 Dec 2026 08:00:00 +0900', '지난 메일 본문 ' + n);
+  ORDER.push(id);
+}
 const MAINFRAME = `<!doctype html><html><head><meta charset="utf-8"><title>메일</title></head><body>
 <a href="/logout">로그아웃</a> <button>메일쓰기</button>
 <div class="x-tree-node-el"><a class="x-tree-node-anchor" href="#"><span>받은메일함</span></a></div>
@@ -107,9 +113,9 @@ async function startBridge(role, stateRoot) {
   } };
 }
 
-function runWorker(stateDir) {
+function runWorker(stateDir, count = 3) {
   return new Promise((resolve, reject) => {
-    const child = spawn(PWSH, ['-NoProfile', '-File', path.join(__dirname, 'extension-worker.ps1'), '-ProgramPath', PROGRAM, '-StateDirectory', stateDir, '-Count', '3']);
+    const child = spawn(PWSH, ['-NoProfile', '-File', path.join(__dirname, 'extension-worker.ps1'), '-ProgramPath', PROGRAM, '-StateDirectory', stateDir, '-Count', String(count)]);
     let out = '', err = '';
     child.stdout.on('data', c => { out += c; });
     child.stderr.on('data', c => { err += c; });
@@ -164,6 +170,39 @@ async function appRequest(pathname, headers) {
     ok('real collector reads 3 mails through the extension tab (no Edge debugging)');
     assert.ok(await mailPage.evaluate(() => document.querySelector('.x-tree-node-el').classList.contains('x-tree-selected')));
     ok('received inbox opened in the user tab');
+
+    // 12건 수집 시간(모의 웹메일, 작업 프로세스 시작 시간 제외). 확장프로그램이 다음 작업을 기다리는 시간이 대부분입니다.
+    const timed = await runWorker(bridge.stateDir, 12);
+    assert.strictEqual(timed.status, 'success', JSON.stringify(timed.error || timed).slice(0, 500));
+    assert.strictEqual(timed.mails.length, 12);
+    console.log(`timing - 12 mails through the extension tab: ${timed.elapsedMs} ms`);
+    if (process.env.EXMAIL_E2E_TIMING_ONLY) return;
+    assert.ok(timed.elapsedMs < 8000, 'collection of 12 mails took ' + timed.elapsedMs + ' ms');
+    ok('12 mails collected without waiting for the next wake-up between batches');
+
+    // 설정 화면에서 자동 동기화를 켜면 앱까지 전달되고, 앱의 판단이 설정 화면에 표시됩니다.
+    const optionsPage = await context.newPage();
+    await optionsPage.goto(`chrome-extension://${new URL(worker.url()).host}/options.html`);
+    await optionsPage.waitForFunction(() => document.getElementById('sync-interval').value === '30');
+    assert.strictEqual(await optionsPage.isChecked('#sync-enabled'), false);
+    ok('auto sync is off by default');
+    await optionsPage.check('#sync-enabled');
+    await optionsPage.fill('#sync-interval', '10');
+    await optionsPage.fill('#sync-idle', '2');
+    await optionsPage.fill('#sync-count', '15');
+    await optionsPage.click('#save');
+    await optionsPage.waitForFunction(() => document.getElementById('saved').textContent.includes('저장했습니다'));
+    let synced = null;
+    for (let i = 0; i < 100; i++) {
+      synced = await worker.evaluate(async () => (await chrome.storage.session.get('status')).status.sync);
+      if (synced && synced.enabled && synced.decision === 'not-paired') break;
+      await sleep(200);
+    }
+    assert.ok(synced && synced.enabled && synced.decision === 'not-paired', JSON.stringify(synced));
+    await optionsPage.click('#check');
+    await optionsPage.waitForFunction(() => document.getElementById('sync-state').textContent.includes('불러온 뒤'));
+    ok('sync setting reaches the app; app waits until the internal PC has asked once');
+    await optionsPage.close();
 
     await mailPage.close();
     await sleep(500);

@@ -13,6 +13,7 @@ $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'Transfer.Image.ps1')
 . (Join-Path $PSScriptRoot 'Maintenance.ps1')
 . (Join-Path $PSScriptRoot 'ExtensionProbe.ps1')
+. (Join-Path $PSScriptRoot 'Sync.ps1')
 function Write-BridgeJson {
     param([string]$Path, $Value)
     $folder = Split-Path -Parent $Path
@@ -204,10 +205,21 @@ function Test-BridgeId {
     param([string]$Value)
     return $Value -cmatch '^[a-f0-9]{32}$'
 }
+function Get-BridgeInboxSignature {
+    param($File)
+    return ([string]$File.Length+':'+[string]$File.LastWriteTimeUtc.Ticks)
+}
 function Read-BridgeInbox {
-    param([string]$Folder)
-    foreach($file in @(Get-ChildItem -LiteralPath $Folder -Filter 'MailTransfer-*.txt' -File -ErrorAction SilentlyContinue)){
+    # $Skip: 이미 확인했고 다시 볼 필요가 없는 파일(경로 -> 크기:수정시각). 바뀌지 않은 파일은 다시 읽지 않습니다.
+    param([string]$Folder,$Skip=$null)
+    $files=@(Get-ChildItem -LiteralPath $Folder -Filter 'MailTransfer-*.txt' -File -ErrorAction SilentlyContinue)
+    if($null -ne $Skip -and $Skip.Count -gt 64){
+        $present=@{};foreach($file in $files){$present[$file.FullName]=$true}
+        foreach($name in @($Skip.Keys)){if(-not $present.ContainsKey($name)){$Skip.Remove($name)}}
+    }
+    foreach($file in $files){
         if($file.Name-cnotmatch'^MailTransfer-(?:Request|Result)-[a-f0-9]{32}(?: \([0-9]+\))?\.txt$'){continue}
+        if($null -ne $Skip -and [string]$Skip[$file.FullName] -ceq (Get-BridgeInboxSignature $file)){continue}
         try {
             # Ignore partial gateway downloads; the poll loop tries them again.
             $packet=Read-BridgeJson $file.FullName
@@ -241,7 +253,7 @@ function Remove-BridgeExchangePacket {
   $file=Get-Item -LiteralPath $full
   if($file.Attributes -band [IO.FileAttributes]::ReparsePoint){return $false}
   $packet=Read-BridgeJson $full
-  $kinds=if($Prefix -eq 'Request'){@('key-request','mail-request','attachment-request')}else{@('public-key','mail-result','attachment-result')}
+  $kinds=if($Prefix -eq 'Request'){@('key-request','mail-request','attachment-request')}else{@('public-key','mail-result','attachment-result','mail-sync')}
   if($packet.schemaVersion -ne 4 -or $packet.requestId -cne $RequestId -or $packet.kind -notin $kinds){return $false}
   [IO.File]::Delete($full);return $true
  }catch{return $false}
@@ -294,5 +306,5 @@ function Restore-BridgeExchangeCleanup {
 
 function Test-BridgeLoginRequiredCode {
  param([string]$Code)
- return $Code-in@('LOGIN_REQUIRED','LOGIN_INVALID_CREDENTIALS','LOGIN_FAILED','LOGIN_ACCOUNT_LOCKED','WEBMAIL_SESSION_EXPIRED','LOGIN_PAGE_NOT_READY','WEBMAIL_LOGIN_REQUIRED','AUTHENTICATED_MAIL_PAGE_REQUIRED','LOGIN_PAGE_REQUIRED','WEBMAIL_LOGIN_TIMEOUT')
+ return $Code-in@('LOGIN_REQUIRED','CREDENTIAL_KEY_MISMATCH','LOGIN_INVALID_CREDENTIALS','LOGIN_FAILED','LOGIN_ACCOUNT_LOCKED','WEBMAIL_SESSION_EXPIRED','LOGIN_PAGE_NOT_READY','WEBMAIL_LOGIN_REQUIRED','AUTHENTICATED_MAIL_PAGE_REQUIRED','LOGIN_PAGE_REQUIRED','WEBMAIL_LOGIN_TIMEOUT')
 }

@@ -4,7 +4,9 @@
 importScripts('page-probe.generated.js');
 
 const VERSION = chrome.runtime.getManifest().version;
-const DEFAULTS = { port: 8765, rodiOrigins: [], maxChars: 12000, defaultCount: 5 };
+const DEFAULTS = { port: 8765, rodiOrigins: [], maxChars: 12000, defaultCount: 5, syncEnabled: false, syncInterval: 30, syncIdle: 3, syncCount: 20 };
+// 앱이 한 번에 받는 결과 크기 한도(32MB)보다 조금 작게 잡습니다.
+const RESULT_LIMIT = 32 * 1024 * 1024 - 4096;
 const PAGE_OPERATIONS = {
   status: exmailPageStatus,
   keepAlive: exmailPageKeepAlive,
@@ -22,15 +24,15 @@ function asciiJson(value) {
   return JSON.stringify(value).replace(/[\u007f-\uffff]/g, c => '\\u' + c.charCodeAt(0).toString(16).padStart(4, '0'));
 }
 
-async function callApp(path, { method = 'GET', body, timeout = 10000 } = {}) {
+async function callApp(path, { method = 'GET', body, text, timeout = 10000 } = {}) {
   const { port } = await getSettings();
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeout);
   const headers = { 'X-EXMail-Extension': '1' };
-  if (body !== undefined) headers['Content-Type'] = 'application/json';
+  if (body !== undefined || text !== undefined) headers['Content-Type'] = 'application/json';
   try {
     const response = await fetch(`http://127.0.0.1:${Number(port)}${path}`, {
-      method, headers, body: body === undefined ? undefined : asciiJson(body),
+      method, headers, body: text !== undefined ? text : (body === undefined ? undefined : asciiJson(body)),
       signal: controller.signal, cache: 'no-store', credentials: 'omit',
     });
     let data = null;
@@ -46,7 +48,12 @@ async function callApp(path, { method = 'GET', body, timeout = 10000 } = {}) {
   }
 }
 
+// 같은 내용은 다시 쓰지 않습니다(수집 중에는 0.3초마다 호출됩니다).
+let lastStatusPatch = '';
 async function setStatus(patch) {
+  const key = JSON.stringify(patch);
+  if (key === lastStatusPatch) return;
+  lastStatusPatch = key;
   const { status } = await chrome.storage.session.get('status');
   await chrome.storage.session.set({ status: { ...(status || {}), ...patch, at: Date.now() } });
 }
@@ -80,33 +87,60 @@ async function runJob(job, tab) {
     const code = /^[A-Z][A-Z0-9_]+$/.test(String(error && error.message)) ? error.message : 'EXTENSION_SCRIPT_FAILED';
     result = { jobId: job.jobId, ok: false, code };
   }
-  await callApp('/api/ext/probe/result', { method: 'POST', body: result, timeout: 60000 });
+  // 너무 큰 결과는 보내지 않고 바로 실패로 알립니다. 앱이 한 건씩 다시 요청합니다.
+  let text = asciiJson(result);
+  if (text.length > RESULT_LIMIT) {
+    result = { jobId: job.jobId, ok: false, code: 'PROBE_RESULT_TOO_LARGE' };
+    text = asciiJson(result);
+  }
+  await callApp('/api/ext/probe/result', { method: 'POST', text, timeout: 60000 });
   await setStatus({ lastJob: { op: job.op, ok: result.ok, code: result.code || '' } });
 }
 
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+const HOT_MS = 8000;        // 작업 직후 이 시간 동안은 다음 작업을 바로 가져갑니다.
+const HOT_INTERVAL_MS = 300;
+const HOT_LIMIT_MS = 300000; // 한 번 깨어나 계속 묻는 최대 시간. 지나면 평소 주기(2초)로 돌아갑니다.
 let polling = null;
 let lastPoll = 0;
 async function pollProbe() {
   if (polling) return polling;
-  if (Date.now() - lastPoll < 1500) return;
+  if (Date.now() - lastPoll < 1000) return;
   lastPoll = Date.now();
   polling = (async () => {
     try {
-      // 작업이 이어서 오면(목록 → 본문 2건씩) 쉬지 않고 처리합니다.
-      for (let i = 0; i < 200; i++) {
+      // 수집은 '목록 → 본문 묶음 → 다음 묶음' 순서의 작업으로 이어집니다. 앱이 다음 작업을 만들 때까지
+      // 다음 깨움(2초)을 기다리지 않도록, 수집 중(fast)이거나 작업 직후에는 0.3초 간격으로 묻습니다.
+      const started = Date.now();
+      let hotUntil = 0;
+      while (Date.now() - started < HOT_LIMIT_MS) {
+        const settings = await getSettings();
         const mail = await findMailTab();
         const reply = await callApp('/api/ext/probe/poll', {
           method: 'POST',
-          body: { version: VERSION, mailTab: { present: mail.present, mainframe: !!mail.tab } },
+          body: {
+            version: VERSION,
+            mailTab: { present: mail.present, mainframe: !!mail.tab },
+            sync: {
+              enabled: settings.syncEnabled === true, intervalMinutes: Number(settings.syncInterval),
+              idleMinutes: Number(settings.syncIdle), count: Number(settings.syncCount),
+            },
+          },
         });
-        await setStatus({ appOk: true, appError: '', role: reply.role || null, mailTab: !!mail.tab, mailPage: mail.present });
-        if (!reply.job) break;
-        await runJob(reply.job, mail.tab);
+        await setStatus({ appOk: true, appError: '', role: reply.role || null, mailTab: !!mail.tab, mailPage: mail.present, sync: reply.sync || null });
+        if (reply.job) {
+          await runJob(reply.job, mail.tab);
+          hotUntil = Date.now() + HOT_MS;
+          continue;
+        }
+        if (!(reply.fast === true || Date.now() < hotUntil)) break;
+        await sleep(HOT_INTERVAL_MS);
       }
     } catch (error) {
       await setStatus({ appOk: false, appError: String(error && error.message || error) });
     } finally {
       polling = null;
+      lastPoll = Date.now();
     }
   })();
   return polling;

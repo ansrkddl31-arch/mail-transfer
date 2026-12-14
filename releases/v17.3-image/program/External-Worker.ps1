@@ -24,6 +24,17 @@ try{
  $packet=Read-BridgeJson $RequestPath
  $id=[string]$packet.requestId
  if(-not (Test-BridgeId $id)){throw 'REQUEST_ID_INVALID'}
+ if($packet.kind -eq 'sync-request'){
+  # 자동 동기화: 내부 요청 없이, 새 메일만 미리 보냅니다(Sync.ps1). 새 메일이 없으면 화면을 건드리지 않습니다.
+  Write-WorkerStatus 'collecting' '자동 동기화: 새 메일을 확인합니다. 마우스·키보드 사용 가능 · F4 중지'
+  $sync=Invoke-ExternalSyncJob $packet $StateDirectory $Inbox $Configuration
+  $script:workerSendStatus=[string]$sync.sendStatus;$script:workerCollectedCount=[int]$sync.count
+  if($sync.code -eq 'success'){$script:workerCollectionStatus='success'}
+  Set-OperationStep 'FINISH' 20
+  Complete-OperationTrace ''
+  Write-WorkerStatus 'done' (Get-MailSyncOutcomeText ([string]$sync.code) ([int]$sync.count)) ([string]$sync.code)
+  return
+ }
  $outbox=Join-Path $StateDirectory 'outbox';[void][IO.Directory]::CreateDirectory($outbox)
  $resultPath=Join-Path $outbox ('MailTransfer-Result-'+$id+'.txt');$script:workerResultPath=$resultPath
  if(Test-Path -LiteralPath $resultPath){$result=Read-BridgeJson $resultPath}
@@ -39,6 +50,8 @@ try{
     Write-WorkerStatus 'authenticating' '외부 웹메일 로그인 상태를 확인합니다. 로그인 요청이면 Edge 창에서 생체 인증을 완료하세요. 인증이 끝나야 메일을 수집합니다.'
     $profile=Join-Path $StateDirectory 'EdgeProfile'
     $result=Read-ExternalMailRequest $packet $profile $key
+    # 내부 PC가 연결 키를 보관·갱신할 수 있게 응답마다 공개키를 넣습니다(연결 준비 왕복을 줄임).
+    try{$result.publicXml=$key.ToXmlString($false)}catch{}
    }else{throw 'REQUEST_KIND_INVALID'}
   }finally{if($key){$key.Dispose()}}
   if($result.kind-eq'mail-result'){
@@ -75,6 +88,14 @@ try{
  # Attachment payloads remain in the external outbox after transfer.
  Set-OperationStep 'FINISH' 20
  $script:workerSendStatus='submitted'
+ if($result.kind -eq 'mail-result'){
+  # 내부로 보낸 메일 번호와 AI 설정을 기록합니다. 자동 동기화가 같은 메일을 다시 보내지 않게 합니다.
+  try{
+   $sentUids=@(@($result.mails|Where-Object{$null -ne $_}|ForEach-Object{[string]$_.sourceUid})+@($packet.have|Where-Object{$null -ne $_}|ForEach-Object{[string]$_}))
+   $syncAi=$null;try{if($packet.ai.enabled -eq $true){$syncAi=ConvertTo-MailAiPreferences $packet.ai}}catch{}
+   Add-MailSyncLedgerSent $StateDirectory $sentUids -Paired -SetAi -Ai $syncAi
+  }catch{}
+ }
  Add-BridgeExchangeCleanup $StateDirectory $Inbox 'External' $id $RequestPath
  Invoke-BridgeExchangeCleanup $StateDirectory $Inbox 'External'
  $status=if($result.status){[string]$result.status}else{'success'}

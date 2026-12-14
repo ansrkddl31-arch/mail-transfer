@@ -1,0 +1,353 @@
+#requires -Version 7
+# 속도 개선 검사: 자동 동기화(서명 묶음·원장·일정·내부 병합), 연결 키 보관, 증분 새로고침, 수신함 재분석 생략.
+# Windows 화면·Edge·자료교환은 실행하지 않습니다. 화면 전송과 유휴 시간은 대역 함수로 바꿉니다.
+$ErrorActionPreference='Stop'
+$repo=Split-Path -Parent $PSScriptRoot
+$program=Join-Path $repo 'program'
+. (Join-Path $program 'Start-Bridge.ps1') -LibraryOnly
+. (Join-Path $program 'Start-External.ps1') -LibraryOnly
+$failures=New-Object Collections.Generic.List[string]
+function Check([bool]$Condition,[string]$Name){if(-not $Condition){$failures.Add($Name);Write-Host "FAIL $Name"}}
+function Expect-Error([scriptblock]$Block,[string]$Code,[string]$Name){
+ try{& $Block;$failures.Add("$Name (no error)");Write-Host "FAIL $Name (no error)"}
+ catch{if($_.Exception.Message -cne $Code){$failures.Add("$Name ($($_.Exception.Message))");Write-Host "FAIL $Name got $($_.Exception.Message)"}}
+}
+$root=Join-Path ([IO.Path]::GetTempPath()) ('exmail-sync-'+[Guid]::NewGuid().ToString('N'))
+$ext=Join-Path $root 'External';$int=Join-Path $root 'Internal';$extInbox=Join-Path $root 'ext-inbox';$intInbox=Join-Path $root 'int-inbox'
+foreach($folder in @($ext,$int,$extInbox,$intInbox)){[void][IO.Directory]::CreateDirectory($folder)}
+$extKey=New-BridgeKey;$otherKey=New-BridgeKey
+$script:extPrivateXml=$extKey.ToXmlString($true);$extPublic=$extKey.ToXmlString($false)
+function NewMail([string]$Uid,[string]$Subject='제목',[string]$Ai=''){
+ $mail=[pscustomobject]@{id="<m$Uid@ex.co.kr>";sourceUid=$Uid;subject=$Subject;from='김과장';to='나';date='Mon, 14 Dec 2026 09:00:00 +0900';body="본문 $Uid";attachments=@()}
+ if($Ai){$mail|Add-Member -NotePropertyName ai -NotePropertyValue ([pscustomobject]@{status=$Ai;summary='요약'})}
+ return $mail
+}
+function InternalState{
+ $s=New-InternalBridgeState;$s.inbox=$intInbox;$s.attachmentDataDirectory=$int;$s.transferReady=$true;return $s
+}
+function Uids($mails){return (@($mails|ForEach-Object{[string]$_.sourceUid}) -join ',')}
+try{
+ # ---- 설정 값 검증 ----
+ $settings=ConvertTo-MailSyncSettings ([pscustomobject]@{enabled=$true;intervalMinutes=10;idleMinutes=2;count=15})
+ Check ($settings.enabled -and $settings.intervalMinutes -eq 10 -and $settings.idleMinutes -eq 2 -and $settings.count -eq 15) 'settings accepted'
+ $settings=ConvertTo-MailSyncSettings ([pscustomobject]@{enabled='yes';intervalMinutes=1;idleMinutes=0;count=5000})
+ Check (-not $settings.enabled -and $settings.intervalMinutes -eq 30 -and $settings.idleMinutes -eq 3 -and $settings.count -eq 20) 'invalid settings fall back to safe defaults (off)'
+ Check (-not (ConvertTo-MailSyncSettings $null).enabled) 'missing settings mean off'
+
+ # ---- 원장 ----
+ Check (-not (Read-MailSyncLedger $ext).paired) 'new ledger is not paired'
+ Add-MailSyncLedgerSent $ext @('10000001','10000002','bad','10000001') -Paired
+ $ledger=Read-MailSyncLedger $ext
+ Check ($ledger.paired -and ($ledger.sent -join ',') -ceq '10000001,10000002') 'ledger keeps valid unique ids'
+ $many=@(1..3100|ForEach-Object{[string](20000000+$_)})
+ Add-MailSyncLedgerSent $ext $many
+ $ledger=Read-MailSyncLedger $ext
+ Check ($ledger.sent.Count -eq 3000 -and $ledger.sent[-1] -ceq '20003100' -and $ledger.sent -cnotcontains '10000001') 'ledger keeps newest 3000'
+ Remove-Item (Join-Path $ext 'sync-state.json')
+
+ # ---- 서명 묶음 ----
+ $id=[Guid]::NewGuid().ToString('N')
+ $packet=New-MailSyncPacket $id @((NewMail '10000005'),(NewMail '10000004')) @('10000005','10000004','10000003') $extKey
+ $wire=($packet|ConvertTo-Json -Depth 100 -Compress)|ConvertFrom-Json
+ Check ($wire.payload -like '*본문 10000005*') 'payload stays readable plain text'
+ $read=Read-MailSyncPacket $wire $extPublic
+ Check ((Uids $read.mails) -ceq '10000005,10000004' -and ($read.order -join ',') -ceq '10000005,10000004,10000003') 'signed packet verified and read'
+ Expect-Error {Read-MailSyncPacket $wire $otherKey.ToXmlString($false)} 'SYNC_SIGNATURE_INVALID' 'other key rejected'
+ Expect-Error {Read-MailSyncPacket $wire ''} 'SYNC_KEY_NOT_READY' 'no key rejected'
+ $tampered=($packet|ConvertTo-Json -Depth 100 -Compress)|ConvertFrom-Json;$tampered.payload=$tampered.payload.Replace('본문 10000005','바뀐 10000005')
+ Expect-Error {Read-MailSyncPacket $tampered $extPublic} 'SYNC_SIGNATURE_INVALID' 'tampered payload rejected'
+ $swapped=($packet|ConvertTo-Json -Depth 100 -Compress)|ConvertFrom-Json;$swapped.requestId=('b'*32)
+ Expect-Error {Read-MailSyncPacket $swapped $extPublic} 'SYNC_PACKET_INVALID' 'request id must match signed content'
+ Expect-Error {Read-MailSyncPacket $wire $extPublic ([DateTime]::UtcNow.AddDays(8))} 'SYNC_PACKET_EXPIRED' 'old packet rejected'
+ Check (Test-BridgePublicKeyXml $extPublic) 'public key accepted'
+ Check (-not (Test-BridgePublicKeyXml $script:extPrivateXml)) 'private key material refused'
+
+ # ---- 내부: 연결 키 보관 ----
+ $s=InternalState
+ Set-InternalPublicKey $s $extPublic
+ Check ((Read-InternalPublicKey $int) -ceq $extPublic) 'public key persisted'
+ $app=@{role=$null;internal=$null;external=$null;configurationFile=(Join-Path $root 'settings.json');stateRoot=$root;stateDir='';port=8765}
+ Set-BridgeRole $app 'Internal' $intInbox
+ Check ($app.internal.publicXml -ceq $extPublic) 'saved key loaded at start (no handshake needed)'
+ Submit-InternalBridgeRequest $app.internal 'refresh' '' '' $int '' 5
+ $sent=$app.internal.sendQueue.Dequeue()
+ Check ((Read-BridgeJson $sent.path).kind -eq 'mail-request' -and -not $app.internal.connecting) 'first refresh after restart goes straight to mail request'
+ Set-InternalPublicKey $s ''
+ Check ($null -eq (Read-InternalPublicKey $int) -and $null -eq $s.publicXml) 'reset removes saved key'
+ Write-BridgeJson (Join-Path $int 'external-public-key.json') @{schemaVersion=1;publicXml=$script:extPrivateXml}
+ Check ($null -eq (Read-InternalPublicKey $int)) 'saved file with private material ignored'
+ Remove-Item (Join-Path $int 'external-public-key.json')
+
+ # ---- 내부: 이미 가진 메일 번호(have)와 증분 결과 ----
+ $s=InternalState;$s.publicXml=$extPublic
+ $s.mails=@((NewMail '10000003'),(NewMail '10000002'),(NewMail '10000001'))
+ Submit-InternalBridgeRequest $s 'refresh' '' '' $int '' 5
+ $request=Read-BridgeJson $s.sendQueue.Dequeue().path
+ Check ($null -eq $request.have) 'no have list until a result established the AI setting'
+ $s.busy=$false;$s.resultAiSignature='off'
+ Submit-InternalBridgeRequest $s 'refresh' '' '' $int '' 5
+ $request=Read-BridgeJson $s.sendQueue.Dequeue().path
+ Check ((@($request.have) -join ',') -ceq '10000003,10000002,10000001') 'have list sent'
+ # 외부가 새 메일 2건과 순서만 보냄
+ $result=@{schemaVersion=4;kind='mail-result';requestId=$s.pendingId;status='success';authenticated=$true;mails=@((NewMail '10000005'),(NewMail '10000004'));failedMails=@();incremental=$true;order=@('10000005','10000004','10000003','10000002');publicXml=$extPublic}
+ $file=Join-Path $intInbox ('MailTransfer-Result-'+$s.pendingId+'.txt');Write-BridgeJson $file $result
+ Update-InternalBridgeInbox $s $intInbox $int
+ Check ((Uids $s.mails) -ceq '10000005,10000004,10000003,10000002') "incremental result rebuilt in inbox order ($(Uids $s.mails))"
+ Check (-not $s.busy -and $s.status -like '*4건*' -and $s.status -like '*새 메일 2건*') "incremental status text ($($s.status))"
+ $cache=Read-BridgeJson (Join-Path $int 'last-mail-result.json')
+ Check (@($cache.mails).Count -eq 4 -and $cache.aiSignature -ceq 'off' -and $cache.incremental -ne $true) 'cache holds the full rebuilt list'
+ Remove-Item $file -ErrorAction SilentlyContinue
+ # 새 메일이 없는 증분 결과
+ Submit-InternalBridgeRequest $s 'refresh' '' '' $int '' 5;[void]$s.sendQueue.Dequeue()
+ $file=Join-Path $intInbox ('MailTransfer-Result-'+$s.pendingId+'.txt')
+ Write-BridgeJson $file @{schemaVersion=4;kind='mail-result';requestId=$s.pendingId;status='success';authenticated=$true;mails=@();failedMails=@();incremental=$true;order=@('10000005','10000004','10000003')}
+ Update-InternalBridgeInbox $s $intInbox $int
+ Check ((Uids $s.mails) -ceq '10000005,10000004,10000003' -and -not $s.busy) 'incremental result with no new mail keeps cached mails in new order'
+ Remove-Item $file -ErrorAction SilentlyContinue
+ # AI 사용 중이면 요약이 있는 메일만 have에 넣음
+ $s=InternalState;$s.publicXml=$extPublic
+ $s.aiPreferences=@{enabled=$true;extractSchedule=$false;provider=@(Get-MailAiProviders)[0].id;maxCount=10}
+ $s.mails=@((NewMail '10000003' '제목' 'success'),(NewMail '10000002' '제목' 'not-requested'),(NewMail '10000001'))
+ $s.resultAiSignature=Get-MailAiSignature (ConvertTo-MailAiPreferences $s.aiPreferences)
+ Submit-InternalBridgeRequest $s 'refresh' '' '' $int '' 5
+ Check ((@((Read-BridgeJson $s.sendQueue.Dequeue().path).have) -join ',') -ceq '10000003') 'with AI on, only summarized mails are skipped'
+ $s.busy=$false;$s.aiPreferences.maxCount=20
+ Submit-InternalBridgeRequest $s 'refresh' '' '' $int '' 5
+ Check ($null -eq (Read-BridgeJson $s.sendQueue.Dequeue().path).have) 'changed AI setting requests everything again'
+ # 연결 키 불일치 응답: 새 키로 맞추고 다시 로그인 안내
+ $s=InternalState;$s.publicXml=$otherKey.ToXmlString($false)
+ Submit-InternalBridgeRequest $s 'login' 'user' 'pass' $int '' 5;[void]$s.sendQueue.Dequeue()
+ $file=Join-Path $intInbox ('MailTransfer-Result-'+$s.pendingId+'.txt')
+ Write-BridgeJson $file @{schemaVersion=4;kind='mail-result';requestId=$s.pendingId;status='failed';authenticated=$false;mails=@();publicXml=$extPublic;error=@{code='CREDENTIAL_KEY_MISMATCH';message=(Get-MailFailureMessage 'CREDENTIAL_KEY_MISMATCH')}}
+ Update-InternalBridgeInbox $s $intInbox $int
+ Check ($s.publicXml -ceq $extPublic -and $s.loginNeeded -and -not $s.busy -and $s.loginError -like '*다시 입력*') 'key mismatch reply updates the key and asks to log in again'
+ Remove-Item $file -ErrorAction SilentlyContinue
+
+ # ---- 수신함: 관계없는 파일은 한 번만 분석 ----
+ $s=InternalState;$s.publicXml=$extPublic
+ $stray=Join-Path $intInbox ('MailTransfer-Result-'+('c'*32)+'.txt')
+ Write-BridgeJson $stray @{schemaVersion=4;kind='mail-result';requestId=('c'*32);status='success';mails=@((NewMail '10000009'))}
+ Update-InternalBridgeInbox $s $intInbox $int
+ Check ($s.inboxSkip.ContainsKey($stray) -and @($s.mails).Count -eq 0) 'unrelated result ignored and remembered'
+ Check (@(Read-BridgeInbox $intInbox $s.inboxSkip).Count -eq 0 -and @(Read-BridgeInbox $intInbox).Count -eq 1) 'remembered file is not parsed again'
+ Start-Sleep -Milliseconds 30
+ Write-BridgeJson $stray @{schemaVersion=4;kind='mail-result';requestId=('c'*32);status='success';mails=@((NewMail '10000009'),(NewMail '10000008'))}
+ Check (@(Read-BridgeInbox $intInbox $s.inboxSkip).Count -eq 1) 'changed file is read again'
+ Remove-Item $stray
+
+ # ---- 외부: 대역 웹메일 탭 ----
+ $script:inboxIds=@('10000005','10000004','10000003');$script:sessionCode='';$script:bodyReads=New-Object Collections.Generic.List[string];$script:bodyBatches=New-Object Collections.Generic.List[int]
+ $mime="From: =?UTF-8?B?6rmA6rO87J6l?= <kim@ex.co.kr>`r`nTo: me@ex.co.kr`r`nSubject: =?UTF-8?B?7JiI7IKwIO2ajOydmA==?=`r`nDate: Mon, 14 Dec 2026 09:00:00 +0900`r`nMessage-ID: <mX@ex.co.kr>`r`nMIME-Version: 1.0`r`nContent-Type: text/plain; charset=UTF-8`r`n`r`n안녕하세요 예산 회의 안내입니다.`r`n"
+ function global:Invoke-ExtensionProbe {param([string]$StateDirectory,[string]$Operation,[hashtable]$Arguments=@{},[int]$TimeoutSeconds=120)
+  switch($Operation){
+   'status'{return [pscustomobject]@{ready=$true;reason='AUTHENTICATED_MAIL_SHELL'}}
+   'keepAlive'{if($script:sessionCode){return [pscustomobject]@{code=$script:sessionCode}};return [pscustomobject]@{clicked=$false;extendControls=0}}
+   'openInbox'{return [pscustomobject]@{ok=$true;state='RECEIVED_INBOX_READY'}}
+   'read'{
+    if($Arguments.options.idsOnly){return [pscustomobject]@{ok=$true;ids=@($script:inboxIds|Select-Object -First $Arguments.count);pagesRead=1}}
+    $script:bodyBatches.Add(@($Arguments.options.ids).Count)
+    return [pscustomobject]@{ok=$true;sources=@(foreach($i in $Arguments.options.ids){$script:bodyReads.Add([string]$i);[pscustomobject]@{ok=$true;original=$mime.Replace('mX@',"m$i@")}})}
+   }
+  }
+ }
+ function global:Get-EdgeProfilePages {throw 'EDGE_MUST_NOT_BE_USED'}
+ function global:Invoke-EdgeCdp {throw 'CDP_MUST_NOT_BE_USED'}
+ function global:Assert-MailOperationContinue {}
+ function global:Set-MailOperationPhase {}
+ function global:Set-OperationStep {}
+ function global:Record-OperationFailure {}
+ function global:Register-ExternalAttachments {}
+ function global:Get-ExternalBridgeKey {param([string]$StateDirectory) $key=New-BridgeKey;$key.FromXmlString($script:extPrivateXml);return $key}
+ $script:idle=@{seconds=600;locked=$false}
+ function global:Get-BridgeIdleState {return $script:idle}
+ $script:sendError='';$script:sentFiles=New-Object Collections.Generic.List[string]
+ # 대역 자료교환: 보낸 파일이 내부 수신 폴더에 그대로 도착합니다.
+ function global:Send-BridgePacket {param([string]$Path,[string]$Configuration,[string]$Role)
+  if($script:sendError){throw $script:sendError}
+  $script:sentFiles.Add($Path);Copy-Item -LiteralPath $Path -Destination (Join-Path $intInbox (Split-Path -Leaf $Path))
+ }
+ Write-ExtensionHeartbeat $ext ([pscustomobject]@{version='1.1.0';mailTab=[pscustomobject]@{present=$true;mainframe=$true}})
+
+ # 묶음 크기: 확장 탭은 5건씩
+ $script:inboxIds=@(1..7|ForEach-Object{[string](30000000+$_)})
+ $collection=Read-PagedInboxMails (New-ExtensionProbeTab $ext) 7 $null @{'30000002'=$true}
+ Check (($script:bodyBatches -join ',') -ceq '5,1' -and @($collection.mails).Count -eq 6 -and $collection.omitted -eq 1 -and @($collection.order).Count -eq 7) "extension tab reads 5 per batch and skips known mail ($($script:bodyBatches -join ','))"
+ Check ($script:bodyReads -cnotcontains '30000002') 'known mail body not fetched'
+ $script:inboxIds=@('10000005','10000004','10000003');$script:bodyReads.Clear();$script:bodyBatches.Clear()
+
+ # 직접 요청 + have: 새 메일만 읽고 순서를 함께 보냄
+ $request=[pscustomobject]@{requestId=('a'*32);count=3;collection=$null;sealedCredential=$null;have=@('10000003','10000001')}
+ $result=Read-ExternalMailRequest $request (Join-Path $ext 'EdgeProfile') $null
+ Check ($result.status -eq 'success' -and $result.incremental -eq $true -and (Uids $result.mails) -ceq '10000005,10000004' -and ($result.order -join ',') -ceq '10000005,10000004,10000003') 'request with have returns only new mails plus order'
+ Check (($script:bodyReads -join ',') -ceq '10000005,10000004') 'only new bodies fetched'
+ $request.have=@('10000005','10000004','10000003');$script:bodyReads.Clear()
+ $result=Read-ExternalMailRequest $request (Join-Path $ext 'EdgeProfile') $null
+ Check ($result.status -eq 'success' -and $result.incremental -eq $true -and @($result.mails).Count -eq 0 -and @($result.order).Count -eq 3 -and $script:bodyReads.Count -eq 0) 'nothing new: order only, no body fetch'
+ $request.have=$null
+ $result=Read-ExternalMailRequest $request (Join-Path $ext 'EdgeProfile') $null
+ Check ($result.status -eq 'success' -and $null -eq $result.incremental -and @($result.mails).Count -eq 3) 'request without have is a full result as before'
+ # 예전 키로 잠근 로그인 정보: 로그인된 탭이 있으면 그대로 진행, 없으면 KEY_MISMATCH
+ $sealed=Protect-BridgeCredential $otherKey.ToXmlString($false) 'user' 'pass' ('a'*32)
+ $request=[pscustomobject]@{requestId=('a'*32);count=3;collection=$null;sealedCredential=([pscustomobject]$sealed)}
+ $result=Read-ExternalMailRequest $request (Join-Path $ext 'EdgeProfile') $extKey
+ Check ($result.status -eq 'success') 'stale-key credential ignored when the tab is already logged in'
+ function global:Get-EdgeProfilePages {return @([pscustomobject]@{type='page';url='about:blank'})}
+ function global:Get-ReadyExternalWebmailTab {return @()}
+ $real=Get-Command Invoke-ExtensionProbe
+ $notReady={param([string]$StateDirectory,[string]$Operation) return [pscustomobject]@{ready=$false;reason='LOGIN_PAGE'}}
+ Set-Item function:global:Invoke-ExtensionProbeSaved $real.ScriptBlock;Set-Item function:global:Invoke-ExtensionProbe $notReady
+ $result=Read-ExternalMailRequest $request (Join-Path $ext 'EdgeProfile') $extKey
+ Check ($result.status -eq 'failed' -and $result.error.code -ceq 'CREDENTIAL_KEY_MISMATCH') "stale-key credential reported when login is needed ($($result.error.code))"
+ Set-Item function:global:Invoke-ExtensionProbe (Get-Command Invoke-ExtensionProbeSaved).ScriptBlock
+ function global:Get-EdgeProfilePages {throw 'EDGE_MUST_NOT_BE_USED'}
+
+ # ---- 외부: 자동 동기화 작업 ----
+ $script:bodyReads.Clear()
+ Add-MailSyncLedgerSent $ext @('10000003') -Paired   # 직접 요청으로 이미 보낸 메일
+ $jobId=[Guid]::NewGuid().ToString('N')
+ $syncRequest=[pscustomobject]@{schemaVersion=4;kind='sync-request';requestId=$jobId;count=20;idleSeconds=180}
+ $outcome=Invoke-ExternalSyncJob $syncRequest $ext $extInbox 'config'
+ Check ($outcome.code -ceq 'success' -and $outcome.count -eq 2 -and $outcome.sendStatus -ceq 'submitted') "sync job sent new mails ($($outcome.code))"
+ Check (($script:bodyReads -join ',') -ceq '10000005,10000004' -and $script:sentFiles.Count -eq 1) 'sync read only unsent mails and sent one file'
+ $ledger=Read-MailSyncLedger $ext
+ Check (($ledger.sent -join ',') -ceq '10000003,10000005,10000004' -and $ledger.lastOutcome -ceq 'success' -and $ledger.lastSuccessTicks -gt 0) 'ledger records sent mails'
+ Check (-not (Test-Path (Join-Path $ext "outbox/MailTransfer-Result-$jobId.txt"))) 'sent packet removed from external outbox'
+ $arrived=Join-Path $intInbox "MailTransfer-Result-$jobId.txt"
+ $wire=Read-BridgeJson $arrived
+ Check ($wire.kind -ceq 'mail-sync' -and $wire.payload -like '*예산 회의 안내*') 'transferred file is a readable mail-sync packet'
+
+ # ---- 내부: 미리 온 묶음 받기 ----
+ $s=InternalState
+ $s.mails=@((NewMail '10000003'),(NewMail '10000001'))
+ Update-InternalBridgeInbox $s $intInbox $int
+ Check ((Uids $s.mails) -ceq '10000003,10000001' -and $s.syncDeferred.Count -eq 1) 'without a saved key the packet waits and nothing changes'
+ Set-InternalPublicKey $s $extPublic
+ Update-InternalBridgeInbox $s $intInbox $int
+ Check ((Uids $s.mails) -ceq '10000005,10000004,10000003,10000001') "sync packet merged in inbox order ($(Uids $s.mails))"
+ Check ($s.status -like '*2건*미리*' -and $s.updatedAt) "sync status text ($($s.status))"
+ Check (@((Read-BridgeJson (Join-Path $int 'last-mail-result.json')).mails).Count -eq 4) 'merged list cached for next start'
+ Check ((Read-InternalSyncSeen $int) -ccontains $jobId) 'received packet id remembered'
+ Check (Test-Path (Join-Path $int "cleanup-$jobId.json")) 'received packet scheduled for cleanup'
+ Invoke-BridgeExchangeCleanup $int $intInbox 'Internal'
+ Check (-not (Test-Path $arrived)) 'mail-sync packet removed from receive folder'
+ # 같은 묶음 재수신(복사본 이름)과 위조 묶음
+ $copy=Join-Path $intInbox "MailTransfer-Result-$jobId (1).txt";Write-BridgeJson $copy $wire
+ $s.mails=@($s.mails|Select-Object -Skip 1)
+ Update-InternalBridgeInbox $s $intInbox $int
+ Check ((Uids $s.mails) -ceq '10000004,10000003,10000001') 'duplicate packet not applied twice'
+ Remove-Item $copy -ErrorAction SilentlyContinue
+ $forgedId=[Guid]::NewGuid().ToString('N')
+ $forged=New-MailSyncPacket $forgedId @((NewMail '10000099' '위조')) @('10000099') $otherKey
+ Write-BridgeJson (Join-Path $intInbox "MailTransfer-Result-$forgedId.txt") $forged
+ Update-InternalBridgeInbox $s $intInbox $int
+ Check ((Uids $s.mails) -ceq '10000004,10000003,10000001' -and $s.status -like '*받지 않았습니다*') 'packet signed by another key is refused'
+ Invoke-BridgeExchangeCleanup $int $intInbox 'Internal'
+ # 직접 요청이 진행 중이어도 목록에만 더하고 진행 표시는 건드리지 않음
+ $s.busy=$true;$s.pendingAt=[DateTime]::UtcNow;$s.status='진행 중'
+ $busyId=[Guid]::NewGuid().ToString('N')
+ Write-BridgeJson (Join-Path $intInbox "MailTransfer-Result-$busyId.txt") (New-MailSyncPacket $busyId @((NewMail '10000006')) @('10000006','10000005') $extKey)
+ Update-InternalBridgeInbox $s $intInbox $int
+ Check ((Uids $s.mails) -ceq '10000006,10000004,10000003,10000001' -and $s.status -ceq '진행 중' -and $s.busy) 'sync during a pending request keeps the progress text'
+ Invoke-BridgeExchangeCleanup $int $intInbox 'Internal'
+
+ # ---- 외부: 다시 실행하면 새 메일 없음, 사용 중이면 미룸, 전송 실패 처리 ----
+ $script:bodyReads.Clear();$script:sentFiles.Clear()
+ $syncRequest.requestId=[Guid]::NewGuid().ToString('N')
+ $outcome=Invoke-ExternalSyncJob $syncRequest $ext $extInbox 'config'
+ Check ($outcome.code -ceq 'SYNC_NOTHING_NEW' -and $script:bodyReads.Count -eq 0 -and $script:sentFiles.Count -eq 0) 'nothing new: no body read, no transfer'
+ $script:inboxIds=@('10000006')+$script:inboxIds
+ $script:idle=@{seconds=5;locked=$false};$syncRequest.requestId=[Guid]::NewGuid().ToString('N')
+ $outcome=Invoke-ExternalSyncJob $syncRequest $ext $extInbox 'config'
+ Check ($outcome.code -ceq 'SYNC_POSTPONED_PC_IN_USE' -and $script:sentFiles.Count -eq 0 -and (Read-MailSyncLedger $ext).sent -cnotcontains '10000006') 'user came back: postponed without touching the screen'
+ Check (-not (Test-Path (Join-Path $ext "outbox/MailTransfer-Result-$($syncRequest.requestId).txt"))) 'postponed sync leaves no outgoing file'
+ $script:idle=@{seconds=600;locked=$true};$syncRequest.requestId=[Guid]::NewGuid().ToString('N')
+ Check ((Invoke-ExternalSyncJob $syncRequest $ext $extInbox 'config').code -ceq 'SYNC_POSTPONED_PC_IN_USE') 'locked screen: postponed'
+ $script:idle=@{seconds=600;locked=$false};$script:sendError='CLICK_TARGET_NOT_UNIQUE';$syncRequest.requestId=[Guid]::NewGuid().ToString('N')
+ Expect-Error {Invoke-ExternalSyncJob $syncRequest $ext $extInbox 'config'} 'CLICK_TARGET_NOT_UNIQUE' 'transfer failure surfaces'
+ Check ((Read-MailSyncLedger $ext).sent -cnotcontains '10000006' -and -not (Test-Path (Join-Path $ext "outbox/MailTransfer-Result-$($syncRequest.requestId).txt"))) 'failed transfer: mail stays unsent and file removed'
+ $script:sendError='TRANSFER_SUBMITTED_UNCONFIRMED';$syncRequest.requestId=[Guid]::NewGuid().ToString('N')
+ Expect-Error {Invoke-ExternalSyncJob $syncRequest $ext $extInbox 'config'} 'TRANSFER_SUBMITTED_UNCONFIRMED' 'unconfirmed transfer surfaces'
+ Check ((Read-MailSyncLedger $ext).sent -ccontains '10000006') 'unconfirmed transfer is never resent automatically'
+ # 내부 PC의 직접 요청이 와 있으면 양보
+ $script:sendError='';$script:inboxIds=@('10000007')+$script:inboxIds;$syncRequest.requestId=[Guid]::NewGuid().ToString('N')
+ $waiting=Join-Path $extInbox ('MailTransfer-Request-'+('d'*32)+'.txt');Write-BridgeJson $waiting @{schemaVersion=4;kind='mail-request';requestId=('d'*32)}
+ $before=$script:sentFiles.Count
+ Check ((Invoke-ExternalSyncJob $syncRequest $ext $extInbox 'config').code -ceq 'SYNC_POSTPONED_REQUEST_WAITING' -and $script:sentFiles.Count -eq $before -and (Read-MailSyncLedger $ext).sent -cnotcontains '10000007') 'pending internal request goes first'
+ Remove-Item $waiting
+ $script:sendError='';$script:sessionCode='WEBMAIL_SESSION_EXPIRED';$syncRequest.requestId=[Guid]::NewGuid().ToString('N')
+ Check ((Invoke-ExternalSyncJob $syncRequest $ext $extInbox 'config').code -ceq 'WEBMAIL_SESSION_EXPIRED') 'expired session: skipped with the session code'
+ $script:sessionCode=''
+
+ # ---- 외부: 언제 시작할지 ----
+ $script:started=New-Object Collections.Generic.List[string]
+ function global:Start-ExternalWorker {param([string]$RequestPath,[string]$StateDirectory,[string]$Inbox,[string]$Configuration,[string]$RequestId)
+  $script:started.Add($RequestPath);return @{process=$null;statusFile='';requestId=$RequestId;startedAt=[DateTime]::UtcNow;watchdogAt=[DateTime]::MinValue}
+ }
+ $now=[DateTime]::UtcNow
+ $state=New-ExternalBridgeState;$state.stateDir=$ext;$state.inbox=$extInbox;$state.config='config';$state.transferReady=$true
+ Check ((Get-ExternalSyncDecision $state $now) -ceq 'disabled') 'off by default'
+ Set-ExternalSyncSettings $state ([pscustomobject]@{enabled=$true;intervalMinutes=30;idleMinutes=3;count=20}) $now
+ Check ((Get-ExternalSyncDecision $state $now.AddSeconds(90)) -ceq 'extension-away') 'settings expire when the extension stops reporting'
+ Check ((Get-ExternalSyncDecision $state $now) -ceq 'waiting') 'recent attempt: wait for the interval'
+ $state.syncNextAt=[DateTime]::MinValue
+ $later=$now.AddMinutes(31);Set-ExternalSyncSettings $state ([pscustomobject]@{enabled=$true;intervalMinutes=30;idleMinutes=3;count=20}) $later
+ Write-ExtensionHeartbeat $ext ([pscustomobject]@{version='1.1.0';mailTab=[pscustomobject]@{present=$true;mainframe=$false}})
+ Check ((Get-ExternalSyncDecision $state $later) -ceq 'webmail-tab-missing') 'needs a logged-in webmail tab'
+ Write-ExtensionHeartbeat $ext ([pscustomobject]@{version='1.1.0';mailTab=[pscustomobject]@{present=$true;mainframe=$true}})
+ $script:idle=@{seconds=20;locked=$false};Check ((Get-ExternalSyncDecision $state $later) -ceq 'pc-in-use') 'waits while the PC is in use'
+ $script:idle=@{seconds=-1;locked=$false};Check ((Get-ExternalSyncDecision $state $later) -ceq 'pc-in-use') 'unknown idle time never starts'
+ $script:idle=@{seconds=600;locked=$true};Check ((Get-ExternalSyncDecision $state $later) -ceq 'screen-locked') 'never starts on a locked screen'
+ $script:idle=@{seconds=600;locked=$false}
+ $state.transferReady=$false;Check ((Get-ExternalSyncDecision $state $later) -ceq 'transfer-not-ready') 'needs transfer module';$state.transferReady=$true
+ $state.active=@{requestId='x'};Check ((Get-ExternalSyncDecision $state $later) -ceq 'busy') 'never overlaps another request';$state.active=$null
+ $saved=Read-MailSyncLedger $ext;$unpaired=Read-MailSyncLedger $ext;$unpaired.paired=$false;Save-MailSyncLedger $ext $unpaired
+ Check ((Get-ExternalSyncDecision $state $later) -ceq 'not-paired') 'never starts before the internal PC has asked once'
+ Save-MailSyncLedger $ext $saved
+ Check ((Get-ExternalSyncDecision $state $later) -ceq 'start') 'idle, paired, due: start'
+ Update-ExternalSync $state $later
+ Check ($script:started.Count -eq 1 -and $state.active.sync -eq $true -and $state.phase -ceq 'working') 'sync worker started'
+ $syncFile=Read-BridgeJson $script:started[0]
+ Check ($syncFile.kind -ceq 'sync-request' -and $syncFile.count -eq 20 -and $syncFile.idleSeconds -eq 180 -and (Split-Path -Parent $script:started[0]) -ceq (Join-Path $ext 'sync')) 'sync request file kept outside the receive folder'
+ $records=@((Join-Path $ext "worker-$($state.active.requestId).status.json"),(Join-Path $ext "worker-$($state.active.requestId).trace.json"),(Join-Path $ext "logs/MailTransfer-Trace-$($state.active.requestId).jsonl"))
+ [void][IO.Directory]::CreateDirectory((Join-Path $ext 'logs'));foreach($record in $records){Set-Content -LiteralPath $record -Value '{}'}
+ Complete-ExternalSync $state $state.active ([pscustomobject]@{phase='done';code='success';collectedCount=2;sendStatus='submitted'}) $later
+ Check (-not (Test-Path $script:started[0]) -and $state.syncLastCode -ceq 'success' -and $state.syncFailures -eq 0) 'finished sync cleans its request file'
+ Check (@($records|Where-Object{Test-Path $_}).Count -eq 0) 'routine sync leaves no per-run record files'
+ foreach($record in $records){Set-Content -LiteralPath $record -Value '{}'}
+ Complete-ExternalSync $state $state.active ([pscustomobject]@{phase='done';code='CLICK_TARGET_NOT_UNIQUE';collectedCount=0;sendStatus='failed'}) $later
+ Check (@($records|Where-Object{Test-Path $_}).Count -eq 3 -and $state.syncFailures -eq 1) 'failed transfer keeps its records for diagnosis'
+ $state.syncFailures=0
+ $state.active=$null
+ Check ((Get-ExternalSyncDecision $state $later.AddMinutes(1)) -ceq 'waiting') 'next sync waits for the interval'
+ # 화면 전송 실패가 3번 이어지면 스스로 멈춤, 다시 켜면 재개
+ foreach($n in 1..3){Complete-ExternalSync $state @{requestPath=''} ([pscustomobject]@{phase='done';code='CLICK_TARGET_NOT_UNIQUE';collectedCount=0;sendStatus='failed'}) $later}
+ Check ($state.syncSuspended -and (Get-ExternalSyncDecision $state $later.AddHours(2)) -cin @('suspended','extension-away')) 'three transfer failures suspend sync'
+ Set-ExternalSyncSettings $state ([pscustomobject]@{enabled=$false}) $later
+ Set-ExternalSyncSettings $state ([pscustomobject]@{enabled=$true;intervalMinutes=30;idleMinutes=3;count=20}) $later
+ Check (-not $state.syncSuspended -and $state.syncFailures -eq 0) 'turning it off and on resumes'
+ Complete-ExternalSync $state @{requestPath=''} ([pscustomobject]@{phase='done';code='WEBMAIL_SESSION_EXPIRED';collectedCount=0;sendStatus='not-started'}) $later
+ Check (-not $state.syncSuspended -and $state.syncFailures -eq 0) 'login expiry does not count as a transfer failure'
+ Complete-ExternalSync $state @{requestPath='';stopRequested=$true} ([pscustomobject]@{phase='done';code='USER_ABORTED';collectedCount=0;sendStatus='failed'}) $later
+ Check ($state.syncSuspended -and $state.syncLastCode -ceq 'USER_ABORTED') 'F4 stop suspends sync until re-enabled'
+ Complete-ExternalSync $state @{requestPath=''} ([pscustomobject]@{phase='done';code='SYNC_POSTPONED_PC_IN_USE';collectedCount=0;sendStatus='not-started'}) $later
+ Check ($state.syncNextAt -eq $later.AddMinutes(5)) 'postponed sync retries in five minutes'
+
+ # ---- 확장프로그램 폴링 응답: 설정 반영, fast 표시 ----
+ $app=@{role='External';external=(New-ExternalBridgeState);stateDir=$ext;setupActive=$false}
+ $app.external.stateDir=$ext
+ $poll={param($bodyText)
+  $stream=New-Object IO.MemoryStream
+  Handle-ExtensionBridgeRequest $stream (New-Object IO.StringReader($bodyText)) 'POST' '/api/ext/probe/poll' @{'x-exmail-extension'='1';'content-type'='application/json';'content-length'=[string]$bodyText.Length} $app
+  return (([Text.Encoding]::UTF8.GetString($stream.ToArray()) -split "`r`n`r`n",2)[1]|ConvertFrom-Json)
+ }
+ $reply=& $poll '{"version":"1.1.0","mailTab":{"present":true,"mainframe":true},"sync":{"enabled":true,"intervalMinutes":10,"idleMinutes":2,"count":15}}'
+ Check ($reply.role -ceq 'External' -and $reply.fast -eq $false -and $reply.sync.enabled -eq $true -and $app.external.sync.intervalMinutes -eq 10 -and $app.external.sync.count -eq 15) 'poll applies sync settings'
+ $app.external.active=@{requestId='x'}
+ $reply=& $poll '{"version":"1.0.0","mailTab":{"present":true,"mainframe":true}}'
+ Check ($reply.fast -eq $true -and $reply.sync.enabled -eq $false -and -not $app.external.sync.enabled) 'poll without sync settings (old extension) means off; fast while collecting'
+}finally{
+ $extKey.Dispose();$otherKey.Dispose()
+ Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue
+}
+if($failures.Count){Write-Host ("FAILED {0}: {1}" -f $failures.Count,($failures -join '; '));exit 1}
+Write-Host 'PASS speed-up: signed sync packet, ledger, idle/lock/pairing schedule, suspend rules, internal merge/dedupe/forgery refusal, saved connection key, incremental refresh (have/order), stale-key recovery, inbox re-parse skip, extension batch size and fast poll'
