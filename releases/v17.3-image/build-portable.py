@@ -3,7 +3,7 @@ from pathlib import Path
 import argparse,hashlib,json,os,struct,subprocess,tempfile,zipfile
 ROOT=Path(__file__).resolve().parent
 DIST=ROOT/'dist'
-NAME='EX메일-익스플로러-포터블-v17.3-이미지4'
+NAME='EX메일-익스플로러-포터블-v17.3-이미지5'
 TOP='EX메일 익스플로러 포터블'
 def main():
     parser=argparse.ArgumentParser();parser.add_argument('--zig',default=os.environ.get('ZIG','zig'));args=parser.parse_args()
@@ -23,7 +23,7 @@ def main():
             if p.is_file() and p.suffix in {'.ps1','.cs','.html'}:files['program/'+p.name]=p.read_bytes()
         # Do not ship the installation/startup scripts or old BAT entry point.
         assert 'program/Start-Bridge.ps1' in files and not any(n.endswith('.bat') for n in files)
-        manifest={'release':NAME,'base':'v17.3 image4','platform':'Windows x64','compiler':'Zig '+version,'sha256':{n:hashlib.sha256(b).hexdigest() for n,b in files.items()}}
+        manifest={'release':NAME,'base':'v17.3 image5 + extension link','platform':'Windows x64','compiler':'Zig '+version,'sha256':{n:hashlib.sha256(b).hexdigest() for n,b in files.items()}}
         files['portable-manifest.json']=(json.dumps(manifest,ensure_ascii=False,indent=2)+'\n').encode()
         with zipfile.ZipFile(DIST/(NAME+'.zip'),'w',zipfile.ZIP_DEFLATED) as z:
             for n,b in files.items():z.writestr(TOP+'/'+n,b)

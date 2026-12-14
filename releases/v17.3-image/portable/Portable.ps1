@@ -60,7 +60,7 @@ function Invoke-EXMailPortable {
   $current=Get-Process -Id $PID
   [IO.File]::WriteAllText($paths.owner,(@{processId=$PID;startedTicks=$current.StartTime.ToUniversalTime().Ticks}|ConvertTo-Json -Compress))
   $ownerWritten=$true
-  Write-Host 'EX메일 익스플로러 · 포터블 (이미지4)'
+  Write-Host 'EX메일 익스플로러 · 포터블 (이미지5)'
   Write-Host '이 창을 켜 두세요. 브라우저 탭만 닫아도 프로그램은 계속 실행됩니다.'
   Write-Host '종료: 자료교환 작업을 F4로 중지한 뒤 이 PowerShell 창을 닫으세요.'
   Write-Host ('설정·메일 보관: '+$paths.data)

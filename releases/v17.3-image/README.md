@@ -1,4 +1,25 @@
-# EX메일 익스플로러 v17.3 · 이미지 자동 전송4
+# EX메일 익스플로러 v17.3 · 이미지 자동 전송5 · EX메일 연결 확장프로그램
+
+이미지4의 화면·전송·수집을 그대로 두고, Edge/Chrome 확장프로그램 **EX메일 연결 1.0.0**을 추가했습니다.
+
+- **외부 PC (웹메일 프로브):** 사용자가 브라우저에서 로그인해 둔 `mail.ex.co.kr` 메일 화면 탭을 앱이 확장프로그램을 통해 그대로 사용합니다. 전용 Edge 창과 원격 디버깅 포트를 띄우지 않습니다. 메일을 읽는 JS는 `program/Collector.ps1`의 기존 코드(받은메일함 열기 → 목록 → `viewMime` 원문, 세션 연장)를 `build-extension.py`가 그대로 뽑아 `extension/page-probe.generated.js`로 만듭니다. 탭이 없거나 로그인 상태가 아니거나 확장프로그램이 20초 안에 응답하지 않으면 기존 원격 디버깅 방식으로 넘어갑니다.
+- **내부 PC (로디 패널):** 설정에서 입력한 로디 주소에만 "✉ 외부메일" 패널을 띄웁니다. 채팅창에 `/메일 오늘 온 메일 요약해줘`처럼 입력하고 Enter를 누르면 받은 메일 중 조건(오늘·어제·최근 N일·N건·`@보낸사람`·`#키워드`·`새로`)에 맞는 메일을 질문 아래 붙여 **입력창에 넣기만** 합니다. 보내기는 사용자가 확인 후 직접 누릅니다. 회신 인용은 빼고, 전체 길이는 기본 12,000자로 줄입니다.
+- **앱 연결:** `program/ExtensionProbe.ps1`(새 파일)과 `Start-Bridge.ps1`의 `/api/ext/*` 주소. 고정 확장 ID `kalnndifkmdlmjgjbfahbhoaecjogjhk`의 요청(`X-EXMail-Extension` 머리글 + 확장 Origin)만 받습니다. 외부 수집 작업 프로세스와 HTTP 서버는 상태 폴더의 `extension-probe/` 작업·결과 파일로 주고받습니다. 자료교환 전송과 암호화 결과 형식은 바뀌지 않았습니다.
+
+배포 파일(`dist/`): 설치 HTML·자동설치 BAT·프로그램 ZIP·소스 ZIP `…이미지자동전송5`, 포터블 `…포터블-v17.3-이미지5.zip`, 확장프로그램 `EX메일-연결-확장프로그램-1.0.0.zip`. 확장프로그램 설치·사용법은 [extension/사용방법.txt](extension/사용방법.txt)를 보세요. 앱 하단 버전 표시는 **앱 v17.3 · 이미지5**입니다.
+
+빌드: `python build-extension.py`(확장 생성·ZIP) → `python build.py` → `python build-portable.py --zig <zig 0.13.0>`. `python build-extension.py --check`는 생성 파일이 `Collector.ps1`과 맞는지 확인합니다.
+
+검증:
+
+- `pwsh -NoProfile -File tests/extension-probe.ps1`: 머리글 고정, ASCII 본문, 하트비트 만료, 작업 큐 왕복·오류·만료, 확장 탭 수집 시 Edge/CDP 미사용, 로그인 안 된 탭이면 Edge 방식 전환, 내부 메일 목록.
+- `PWSH=<pwsh> node tests/extension-e2e.cjs`: 실제 Chromium에 확장프로그램을 올리고 실제 `Start-Bridge` HTTP 처리기(pwsh)와 실제 수집 코드(`Read-ExternalMailRequest`)로 흉내 웹메일에서 3건 수집, 다른 출처 거부, 로디 흉내 페이지에서 textarea·contenteditable `/메일` 넣기, 일반 채팅 미가로채기, 새로 불러오기 요청까지 11개 확인. 결과 화면은 `dist/확장-로디패널-시험.png`.
+- 기존 테스트 전체(첫 수집, 정리, 시작프로그램, 이미지 인식·흐름·통합, 포터블, UI, 패키지 브라우저, 메일 알림 CDP)를 다시 통과했습니다.
+
+실제 `mail.ex.co.kr`·실제 로디 화면, 회사 Edge 정책의 확장 허용 여부, Windows 자료교환 클릭은 이 개발 환경에서 실행하지 않았습니다. 회사 PC에서 확인이 필요합니다. 넣은 메일은 질문과 함께 로디 서버로 전송되므로 사내 AI 사용 지침을 확인하세요.
+
+## 이전: 이미지 자동 전송4
+
 
 v17.2 릴리즈의 화면과 메일·첨부·AI 요약·일정 기능을 유지하고 자료교환 전송 경로를 교체했습니다. 사용자 PC에서 ＋·파일 선택·보내기·반대편 수신까지 확인한 이미지 시험 v3의 매칭 코드와 전송 제어를 앱에 연결했습니다.
 

@@ -1,0 +1,174 @@
+// EX메일 연결 · 서비스 워커
+// - 외부 PC: EX메일 앱(127.0.0.1)에 수집 작업이 있는지 묻고, 사용자의 웹메일 탭에서 실행해 결과를 돌려줍니다.
+// - 내부 PC: 로디 화면의 패널이 요청하면 EX메일 앱에서 받은 메일 목록을 가져옵니다.
+importScripts('page-probe.generated.js');
+
+const VERSION = chrome.runtime.getManifest().version;
+const DEFAULTS = { port: 8765, rodiOrigins: [], maxChars: 12000, defaultCount: 5 };
+const PAGE_OPERATIONS = {
+  status: exmailPageStatus,
+  keepAlive: exmailPageKeepAlive,
+  openInbox: exmailPageOpenInbox,
+  read: exmailPageRead,
+};
+
+async function getSettings() {
+  const saved = await chrome.storage.local.get(Object.keys(DEFAULTS));
+  return { ...DEFAULTS, ...saved };
+}
+
+// 앱은 본문이 ASCII인 JSON만 받습니다(한글은 \uXXXX로 보냄).
+function asciiJson(value) {
+  return JSON.stringify(value).replace(/[\u007f-\uffff]/g, c => '\\u' + c.charCodeAt(0).toString(16).padStart(4, '0'));
+}
+
+async function callApp(path, { method = 'GET', body, timeout = 10000 } = {}) {
+  const { port } = await getSettings();
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeout);
+  const headers = { 'X-EXMail-Extension': '1' };
+  if (body !== undefined) headers['Content-Type'] = 'application/json';
+  try {
+    const response = await fetch(`http://127.0.0.1:${Number(port)}${path}`, {
+      method, headers, body: body === undefined ? undefined : asciiJson(body),
+      signal: controller.signal, cache: 'no-store', credentials: 'omit',
+    });
+    let data = null;
+    try { data = await response.json(); } catch (_) {}
+    if (!response.ok) throw new Error((data && data.error) || 'APP_HTTP_' + response.status);
+    return data;
+  } catch (error) {
+    if (error.name === 'AbortError') throw new Error('APP_TIMEOUT');
+    if (error instanceof TypeError) throw new Error('APP_NOT_RUNNING');
+    throw error;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function setStatus(patch) {
+  const { status } = await chrome.storage.session.get('status');
+  await chrome.storage.session.set({ status: { ...(status || {}), ...patch, at: Date.now() } });
+}
+
+// ---------- 외부 PC: 웹메일 프로브 ----------
+function isMainframe(url) {
+  try {
+    const u = new URL(url);
+    return u.protocol === 'https:' && u.hostname === 'mail.ex.co.kr' && /^\/mail\/mainframe\/?$/.test(u.pathname);
+  } catch (_) { return false; }
+}
+
+async function findMailTab() {
+  const tabs = await chrome.tabs.query({ url: 'https://mail.ex.co.kr/*' });
+  const main = tabs.filter(tab => isMainframe(tab.url));
+  return { present: tabs.length > 0, tab: main.find(tab => tab.active) || main[0] || null };
+}
+
+async function runJob(job, tab) {
+  let result;
+  try {
+    const page = PAGE_OPERATIONS[job.op];
+    if (!page) throw new Error('PROBE_OPERATION_INVALID');
+    if (!tab) throw new Error('EXTENSION_MAIL_TAB_NOT_FOUND');
+    const args = job.op === 'read' ? [Number(job.args && job.args.count), (job.args && job.args.options) || {}] : [];
+    const [injection] = await chrome.scripting.executeScript({ target: { tabId: tab.id }, world: 'MAIN', func: page, args });
+    if (!injection) throw new Error('EXTENSION_SCRIPT_FAILED');
+    if (injection.error) throw new Error('EXTENSION_SCRIPT_FAILED');
+    result = { jobId: job.jobId, ok: true, value: injection.result === undefined ? null : injection.result };
+  } catch (error) {
+    const code = /^[A-Z][A-Z0-9_]+$/.test(String(error && error.message)) ? error.message : 'EXTENSION_SCRIPT_FAILED';
+    result = { jobId: job.jobId, ok: false, code };
+  }
+  await callApp('/api/ext/probe/result', { method: 'POST', body: result, timeout: 60000 });
+  await setStatus({ lastJob: { op: job.op, ok: result.ok, code: result.code || '' } });
+}
+
+let polling = null;
+let lastPoll = 0;
+async function pollProbe() {
+  if (polling) return polling;
+  if (Date.now() - lastPoll < 1500) return;
+  lastPoll = Date.now();
+  polling = (async () => {
+    try {
+      // 작업이 이어서 오면(목록 → 본문 2건씩) 쉬지 않고 처리합니다.
+      for (let i = 0; i < 200; i++) {
+        const mail = await findMailTab();
+        const reply = await callApp('/api/ext/probe/poll', {
+          method: 'POST',
+          body: { version: VERSION, mailTab: { present: mail.present, mainframe: !!mail.tab } },
+        });
+        await setStatus({ appOk: true, appError: '', role: reply.role || null, mailTab: !!mail.tab, mailPage: mail.present });
+        if (!reply.job) break;
+        await runJob(reply.job, mail.tab);
+      }
+    } catch (error) {
+      await setStatus({ appOk: false, appError: String(error && error.message || error) });
+    } finally {
+      polling = null;
+    }
+  })();
+  return polling;
+}
+
+// ---------- 내부 PC: 로디 화면 ----------
+async function handleRodiMessage(message) {
+  if (message.type === 'rodi-hello') return { ok: true, data: await callApp('/api/ext/hello'), settings: await getSettings() };
+  if (message.type === 'rodi-mails') return { ok: true, data: await callApp('/api/ext/mails', { timeout: 20000 }) };
+  if (message.type === 'rodi-refresh') {
+    const count = Number(message.count) > 0 ? Number(message.count) : undefined;
+    return { ok: true, data: await callApp('/api/ext/refresh', { method: 'POST', body: count ? { count } : {} }) };
+  }
+  throw new Error('MESSAGE_INVALID');
+}
+
+// 로디 주소는 설정 화면에서 사용자가 직접 넣고 권한을 허용한 곳에서만 패널을 띄웁니다.
+async function syncRodiScripts() {
+  const { rodiOrigins } = await getSettings();
+  const matches = [];
+  for (const origin of rodiOrigins || []) {
+    const pattern = origin.replace(/\/+$/, '') + '/*';
+    try { if (await chrome.permissions.contains({ origins: [pattern] })) matches.push(pattern); } catch (_) {}
+  }
+  try { await chrome.scripting.unregisterContentScripts({ ids: ['rodi'] }); } catch (_) {}
+  if (matches.length) {
+    await chrome.scripting.registerContentScripts([{
+      id: 'rodi', matches, js: ['mail-context.js', 'rodi.js'], runAt: 'document_idle', persistAcrossSessions: true,
+    }]);
+  }
+  await setStatus({ rodiMatches: matches });
+  return matches;
+}
+
+chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  if (!message || typeof message.type !== 'string') return false;
+  if (message.type === 'mail-tick') {
+    pollProbe();
+    return false;
+  }
+  if (message.type === 'sync-rodi') {
+    syncRodiScripts().then(matches => sendResponse({ ok: true, matches }), error => sendResponse({ ok: false, error: error.message }));
+    return true;
+  }
+  if (message.type === 'check-app') {
+    callApp('/api/ext/hello').then(data => sendResponse({ ok: true, data }), error => sendResponse({ ok: false, error: error.message }));
+    return true;
+  }
+  if (message.type.startsWith('rodi-')) {
+    handleRodiMessage(message).then(sendResponse, error => sendResponse({ ok: false, error: String(error && error.message || error) }));
+    return true;
+  }
+  return false;
+});
+
+function setup() {
+  chrome.alarms.create('probe', { periodInMinutes: 0.5 });
+  syncRodiScripts().catch(() => {});
+}
+chrome.runtime.onInstalled.addListener(setup);
+chrome.runtime.onStartup.addListener(setup);
+chrome.alarms.onAlarm.addListener(alarm => { if (alarm.name === 'probe') pollProbe(); });
+chrome.permissions.onAdded.addListener(() => syncRodiScripts().catch(() => {}));
+chrome.permissions.onRemoved.addListener(() => syncRodiScripts().catch(() => {}));
+chrome.action.onClicked.addListener(() => chrome.runtime.openOptionsPage());

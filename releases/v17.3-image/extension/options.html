@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<title>EX메일 연결 설정</title>
+<style>
+  body{font-family:'Malgun Gothic','맑은 고딕',system-ui,sans-serif;margin:0;background:#f3f6fa;color:#1d2433}
+  main{max-width:720px;margin:32px auto;padding:0 20px}
+  h1{font-size:22px;margin:0 0 6px}
+  p.lead{color:#4a5568;margin:0 0 20px}
+  section{background:#fff;border:1px solid #d8dee8;border-radius:12px;padding:18px 20px;margin-bottom:16px}
+  h2{font-size:16px;margin:0 0 10px}
+  label{display:block;font-weight:600;margin:12px 0 6px}
+  input,textarea{width:100%;box-sizing:border-box;border:1px solid #c3ccda;border-radius:8px;padding:8px 10px;font-size:14px;font-family:inherit}
+  textarea{min-height:70px}
+  .row{display:flex;gap:12px}
+  .row>div{flex:1}
+  button{font-size:14px;border:1px solid #0b5cad;background:#0b5cad;color:#fff;border-radius:8px;padding:8px 14px;cursor:pointer;margin-top:12px}
+  button.secondary{background:#fff;color:#0b5cad}
+  .muted{color:#667085;font-size:13px}
+  dl{display:grid;grid-template-columns:150px 1fr;gap:6px 12px;margin:0}
+  dt{color:#667085}
+  dd{margin:0}
+  .ok{color:#067647;font-weight:600}
+  .bad{color:#b42318;font-weight:600}
+  #saved{margin-left:10px}
+</style>
+</head>
+<body>
+<main>
+  <h1>EX메일 연결</h1>
+  <p class="lead">EX메일 익스플로러 앱과 연결하는 확장프로그램입니다. 같은 확장프로그램을 내부 PC와 외부 PC에 각각 설치합니다.</p>
+
+  <section>
+    <h2>연결 상태</h2>
+    <dl>
+      <dt>EX메일 앱</dt><dd id="app">확인 중…</dd>
+      <dt>이 PC 역할</dt><dd id="role">-</dd>
+      <dt>웹메일 탭 (외부)</dt><dd id="mail">-</dd>
+      <dt>로디 패널 (내부)</dt><dd id="rodi">-</dd>
+      <dt>마지막 작업</dt><dd id="job">-</dd>
+    </dl>
+    <button class="secondary" id="check" type="button">다시 확인</button>
+  </section>
+
+  <section>
+    <h2>외부 PC 사용법</h2>
+    <p class="muted">이 브라우저에서 <b>mail.ex.co.kr</b>에 로그인하고 메일 화면 탭을 열어 두세요. 내부 PC에서 메일을 요청하면 EX메일 앱이 이 탭에서 메일을 읽어 자료교환으로 보냅니다. 탭이 없거나 로그인이 풀려 있으면 앱은 기존 방식(전용 Edge 창)으로 진행합니다.</p>
+  </section>
+
+  <section>
+    <h2>내부 PC: 로디 설정</h2>
+    <label for="rodi-origins">로디 주소 (한 줄에 하나)</label>
+    <textarea id="rodi-origins" placeholder="예: https://rodi.ex.co.kr"></textarea>
+    <p class="muted">입력한 주소에서만 오른쪽 아래에 <b>✉ 외부메일</b> 버튼이 나타납니다. 저장할 때 해당 사이트 접근 권한을 묻습니다. 저장한 뒤 로디 화면을 새로고침하세요.</p>
+    <div class="row">
+      <div><label for="default-count">기본으로 넣을 메일 수</label><input id="default-count" type="number" min="1" max="20"></div>
+      <div><label for="max-chars">질문에 넣을 최대 글자 수</label><input id="max-chars" type="number" min="2000" max="200000" step="1000"></div>
+    </div>
+  </section>
+
+  <section>
+    <h2>공통</h2>
+    <label for="port">EX메일 앱 포트</label>
+    <input id="port" type="number" min="1024" max="65535">
+    <p class="muted">앱 기본값은 8765입니다. 바꾸지 않았다면 그대로 두세요.</p>
+  </section>
+
+  <button id="save" type="button">저장</button><span id="saved" class="muted"></span>
+</main>
+<script src="options.js"></script>
+</body>
+</html>

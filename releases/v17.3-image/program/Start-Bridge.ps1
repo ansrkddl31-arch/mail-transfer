@@ -194,6 +194,50 @@ function Get-BridgePublicState {
 }
 
 # ---- HTTP (loopback only), reusing Write-BridgeHttpReply from Start-Internal ----
+# ---- EX메일 연결 확장프로그램: ExtensionProbe.ps1의 로컬 연결 ----
+function Write-ExtensionReply {
+ param($Stream,[int]$Status,$Value)
+ Write-BridgeHttpReply $Stream $Status 'application/json; charset=utf-8' ($Value|ConvertTo-Json -Depth 20 -Compress)
+}
+function Handle-ExtensionBridgeRequest {
+ param($Stream,$Reader,[string]$Method,[string]$Path,$Headers,$App)
+ if(-not(Test-ExtensionHttpHeaders $Headers)){Write-ExtensionReply $Stream 403 @{error='EXTENSION_NOT_ALLOWED'};return}
+ $body=$null
+ if($Method -eq 'POST'){
+  if($Headers['content-type'] -notmatch '^application/json(?:;|$)' -or $Headers.ContainsKey('transfer-encoding')){Write-ExtensionReply $Stream 400 @{error='REQUEST_FORMAT_INVALID'};return}
+  $limit=if($Path -eq '/api/ext/probe/result'){33554432}else{65536}
+  $length=0;if(-not [int]::TryParse([string]$Headers['content-length'],[ref]$length) -or $length -lt 2 -or $length -gt $limit){Write-ExtensionReply $Stream 400 @{error='REQUEST_SIZE_INVALID'};return}
+  $body=Read-ExtensionHttpBody $Reader $length
+ }elseif($Method -ne 'GET'){Write-ExtensionReply $Stream 405 @{error='METHOD_NOT_ALLOWED'};return}
+ try{
+  $route="$Method $Path"
+  if($route -ceq 'GET /api/ext/hello'){
+   Write-ExtensionReply $Stream 200 @{app='exmail';protocol=$script:ExMailExtensionProtocol;role=$App.role;setupActive=[bool]$App.setupActive}
+  }elseif($route -ceq 'POST /api/ext/probe/poll'){
+   if($App.role -ne 'External'){Write-ExtensionReply $Stream 200 @{role=$App.role;job=$null};return}
+   Write-ExtensionHeartbeat $App.stateDir ($body|ConvertFrom-Json)
+   # 앱 설정 중에는 작업을 내주지 않습니다(설정 시험이 화면을 사용).
+   $job=if($App.setupActive){$null}else{Get-NextExtensionProbeJob $App.stateDir}
+   Write-ExtensionReply $Stream 200 @{role='External';job=$job}
+  }elseif($route -ceq 'POST /api/ext/probe/result'){
+   if($App.role -ne 'External'){throw 'ROLE_NOT_EXTERNAL'}
+   Save-ExtensionProbeResult $App.stateDir $body
+   Write-ExtensionReply $Stream 200 @{ok=$true}
+  }elseif($route -ceq 'GET /api/ext/mails'){
+   if($App.role -ne 'Internal'){throw 'ROLE_NOT_INTERNAL'}
+   Write-ExtensionReply $Stream 200 (Get-ExtensionMailList $App.internal)
+  }elseif($route -ceq 'POST /api/ext/refresh'){
+   if($App.role -ne 'Internal'){throw 'ROLE_NOT_INTERNAL'}
+   if($App.setupActive){throw 'SETUP_IN_PROGRESS'}
+   $data=$body|ConvertFrom-Json
+   Submit-InternalBridgeRequest $App.internal 'refresh' '' '' $App.stateDir '' (Get-BridgeCountSetting $data $App.internal.lastCount)
+   Write-ExtensionReply $Stream 200 @{ok=$true}
+  }else{Write-ExtensionReply $Stream 404 @{error='NOT_FOUND'}}
+ }catch{
+  $code='REQUEST_FAILED';if($_.Exception.Message -cmatch '^[A-Z][A-Z0-9_]+$'){$code=$_.Exception.Message}
+  Write-ExtensionReply $Stream 400 @{error=$code}
+ }
+}
 function Handle-BridgeRequest {
  param($Client,$App,[string]$Page,[string]$Token,[int]$ListenPort)
  $stream=$Client.GetStream();$stream.ReadTimeout=1000;$stream.WriteTimeout=3000
@@ -205,6 +249,7 @@ function Handle-BridgeRequest {
   while($true){$line=$reader.ReadLine();if($null -eq $line){return};$total+=$line.Length;if($total -gt 16384){return};if($line -eq ''){break};$colon=$line.IndexOf(':');if($colon -lt 1){return};$name=$line.Substring(0,$colon).ToLowerInvariant();if($headers.ContainsKey($name)){return};$headers[$name]=$line.Substring($colon+1).Trim()}
   if($headers['host'] -notin @("127.0.0.1:$ListenPort","localhost:$ListenPort")){Write-BridgeHttpReply $stream 403 'text/plain; charset=utf-8' '요청을 허용하지 않습니다.';return}
   if($method -eq 'GET' -and $path -eq '/'){Write-BridgeHttpReply $stream 200 'text/html; charset=utf-8' $Page;return}
+  if($path.StartsWith('/api/ext/',[StringComparison]::Ordinal)){Handle-ExtensionBridgeRequest $stream $reader $method $path $headers $App;return}
   if($method -eq 'GET' -and $path -eq '/api/state'){Write-BridgeHttpReply $stream 200 'application/json; charset=utf-8' ((Get-BridgePublicState $App)|ConvertTo-Json -Depth 100 -Compress);return}
   if($method -eq 'POST' -and $path -in @('/api/request','/api/settings','/api/role','/api/diagnostics','/api/stop','/api/attachment','/api/attachment-file','/api/setup','/api/count','/api/ai/settings','/api/ai/preferences','/api/calendar','/api/collection','/api/connection-reset')){
    if($headers['x-mail-transfer-token'] -cne $Token -or $headers['origin'] -notin @("http://127.0.0.1:$ListenPort","http://localhost:$ListenPort") -or $headers['content-type'] -notmatch '^application/json(?:;|$)' -or $headers.ContainsKey('transfer-encoding')){Write-BridgeHttpReply $stream 403 'application/json' '{"error":"REQUEST_NOT_ALLOWED"}';return}

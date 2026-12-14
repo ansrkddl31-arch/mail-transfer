@@ -9,6 +9,7 @@ param(
 $ErrorActionPreference = 'Stop'
 if(-not(Get-Command Assert-MailOperationContinue -ErrorAction SilentlyContinue)){. (Join-Path $PSScriptRoot 'InputGuard.ps1')}
 if(-not(Get-Command Set-OperationStep -ErrorAction SilentlyContinue)){. (Join-Path $PSScriptRoot 'OperationTrace.ps1')}
+if(-not(Get-Command Invoke-ExtensionProbe -ErrorAction SilentlyContinue)){. (Join-Path $PSScriptRoot 'ExtensionProbe.ps1')}
 function Get-MailLoginErrorCode {
     param([string]$Message)
     if ([string]::IsNullOrEmpty($Message)) { return $null }
@@ -925,10 +926,22 @@ if(typeof module!=='undefined'&&module.exports)module.exports={readEdgeMailBackg
     $keepAlive=Get-MailSessionKeepAliveExpression
     return (Get-MailFormatScript) + "`n" + $collector + "`n(async()=>{const extend=()=> $keepAlive; let keepError=''; const keep=()=>{try{const state=extend();if(state.code)keepError=state.code;}catch(_){}};keep();if(keepError)throw new Error(keepError);const timer=setInterval(keep,5000);try{const value=await readEdgeMailBackground($MailCount,$optionsJson);keep();if(keepError){if(!value.sources)throw new Error(keepError);value.sessionError=keepError;}return value;}finally{clearInterval(timer);}})().then(value => ({ok:true,...value}), error => ({ok:false,code:/^[A-Z0-9_]+$/.test(error.message) ? error.message : 'DIRECT_PAGE_READ_FAILED',details:error.details || {}}))"
 }
+# 같은 수집 코드(readEdgeMailBackground)를 Edge 원격 디버깅 또는 확장프로그램 탭에서 실행합니다.
+function Invoke-MailDirectRead {
+ param($Tab,[int]$MailCount,[switch]$IdsOnly,[string[]]$MailIds=@(),[string]$DateFrom='',[string]$DateTo='',[int]$TimeoutSeconds=100)
+ if(Test-ExtensionProbeTab $Tab){
+  # Get-DirectMailExpression과 같은 옵션을 확장프로그램에 넘깁니다.
+  $options=@{idsOnly=[bool]$IdsOnly}
+  if($DateFrom-or$DateTo){$options.dateFrom=$DateFrom;$options.dateTo=$DateTo}
+  if($MailIds.Count -gt 0){$options.ids=@($MailIds)}
+  return (Invoke-ExtensionProbeEvaluate $Tab 'read' @{count=$MailCount;options=$options} $TimeoutSeconds)
+ }
+ return (Invoke-EdgeCdp $Tab.webSocketDebuggerUrl 'Runtime.evaluate' @{expression=(Get-DirectMailExpression $MailCount -IdsOnly:$IdsOnly -MailIds $MailIds -DateFrom $DateFrom -DateTo $DateTo);returnByValue=$true;awaitPromise=$true} -TimeoutSeconds $TimeoutSeconds)
+}
 function Read-PagedInboxMails {
  param($Tab,[int]$MailCount,$Filter=$null)
  Set-OperationStep 'INBOX_IDS' 190
- $reply=Invoke-EdgeCdp $Tab.webSocketDebuggerUrl 'Runtime.evaluate' @{expression=(Get-DirectMailExpression $MailCount -IdsOnly -DateFrom $(if($Filter.mode-eq'range'){$Filter.from}else{''}) -DateTo $(if($Filter.mode-eq'range'){$Filter.to}else{''}));returnByValue=$true;awaitPromise=$true} -TimeoutSeconds 180
+ $reply=Invoke-MailDirectRead $Tab $MailCount -IdsOnly -DateFrom $(if($Filter.mode-eq'range'){$Filter.from}else{''}) -DateTo $(if($Filter.mode-eq'range'){$Filter.to}else{''}) -TimeoutSeconds 180
  $collection=$reply.result.value
  if($null -ne $reply.exceptionDetails -or $collection.ok -ne $true){
   if([string]$collection.code -cmatch '^[A-Z][A-Z0-9_]+$'){throw [string]$collection.code};throw 'MAIL_COLLECTION_FAILED'
@@ -950,7 +963,7 @@ function Read-PagedInboxMails {
     Set-OperationStep 'MAIL_BODY' 110 ($offset+1) $ids.Count
     $batch=@($ids[$offset..($offset+$batchSize-1)])
     try{
-     $reply=Invoke-EdgeCdp $Tab.webSocketDebuggerUrl 'Runtime.evaluate' @{expression=(Get-DirectMailExpression $MailCount -MailIds $batch);returnByValue=$true;awaitPromise=$true}
+     $reply=Invoke-MailDirectRead $Tab $MailCount -MailIds $batch
      $result=$reply.result.value
      if($null -ne $reply.exceptionDetails -or $result.ok -ne $true){if([string]$result.code -cmatch '^[A-Z][A-Z0-9_]+$'){throw [string]$result.code};throw 'MAIL_COLLECTION_FAILED'}
      $sources=@($result.sources);$batchSessionCode=[string]$result.sessionError
@@ -1538,8 +1551,11 @@ async function openReceivedInbox() {
 if(typeof module!=='undefined'&&module.exports)module.exports={submitMailLogin};
 
 '@
+    if (Test-ExtensionProbeTab $Tab) { $reply = Invoke-ExtensionProbeEvaluate $Tab 'openInbox' @{} 30 }
+    else {
     $reply = Invoke-EdgeCdp $Tab.webSocketDebuggerUrl 'Runtime.evaluate' @{
         expression = $script + "`nopenReceivedInbox()"; returnByValue = $true; awaitPromise = $true; userGesture = $true
+    }
     }
     if ($null -ne $reply.exceptionDetails -or $null -eq $reply.result.value) { throw 'INBOX_NAVIGATION_FAILED' }
     $state = $reply.result.value

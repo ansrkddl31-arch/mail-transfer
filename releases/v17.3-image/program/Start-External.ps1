@@ -35,6 +35,22 @@ function Wait-ExternalLoginOrSession {
  }while([DateTime]::UtcNow-lt$deadline)
  throw 'LOGIN_PAGE_NOT_READY'
 }
+function Get-ExternalExtensionProbeTab {
+ param([string]$StateDirectory)
+ if(-not(Test-ExtensionProbeAvailable $StateDirectory)){return $null}
+ try{
+  Set-OperationStep 'EXTENSION_CHECK' 20
+  $state=Invoke-ExtensionProbe $StateDirectory 'status' @{} 20
+  if($state.ready -eq $true){
+   if(Get-Command Write-WorkerStatus -ErrorAction SilentlyContinue){Write-WorkerStatus 'collecting' '확장프로그램이 열린 웹메일 탭에서 메일을 읽습니다.'}
+   return (New-ExtensionProbeTab $StateDirectory)
+  }
+ }catch{
+  if($_.Exception.Message -eq 'USER_ABORTED'){throw}
+  if(Get-Command Record-OperationFailure -ErrorAction SilentlyContinue){$code=[string]$_.Exception.Message;if($code -cmatch '^[A-Z][A-Z0-9_]+$'){Record-OperationFailure $code}}
+ }
+ return $null
+}
 function Read-ExternalMailRequest {
  param($Request,[string]$Profile,$Key)
  $credential=$null;$browserUsed=$false;$authConfirmed=$false;$operationStage='SESSION_CHECK'
@@ -43,6 +59,11 @@ function Read-ExternalMailRequest {
   $count=[int]$Request.count
   if($count -lt 1 -or $count -gt 1000){throw 'MAIL_COUNT_INVALID'}
   if($null -ne $Request.sealedCredential){$credential=Unprotect-BridgeCredential $Key $Request.sealedCredential $Request.requestId}
+  # 확장프로그램이 사용자의 웹메일 탭에서 로그인된 상태를 확인하면 그 탭을 프로브로 씁니다.
+  # 확장이 없거나, 탭이 없거나, 로그인 상태가 아니면 기존 Edge 원격 디버깅 방식으로 계속합니다.
+  $probeTab=Get-ExternalExtensionProbeTab (Split-Path -Parent $Profile)
+  if($null -ne $probeTab){$credential=$null;$tabs=@($probeTab)}
+  else{
   Set-MailOperationPhase '로그인·생체 인증 대기'
   $browserUsed=$true
   Set-OperationStep 'SESSION_CHECK' 45
@@ -68,6 +89,7 @@ function Read-ExternalMailRequest {
     $tabs=@(Get-LoggedInWebmailTab $Profile)
    }
   }else{throw 'LOGIN_REQUIRED'}
+  }
   Set-OperationStep 'INBOX_SELECT' 45
   $operationStage='INBOX_SELECT'
   $authConfirmed=$true
@@ -75,7 +97,7 @@ function Read-ExternalMailRequest {
   if(Get-Command Write-WorkerStatus -ErrorAction SilentlyContinue){Write-WorkerStatus 'collecting' '메일을 수집합니다. 마우스·키보드 사용 가능 · F4 중지'}
   # Keep the session alive before reading: click a "시간연장"(extend session) prompt if present.
   # If we are (back) on the login page, the session is gone — ask the internal side to log in again.
-  $keep=Invoke-EdgeCdp $tabs[0].webSocketDebuggerUrl 'Runtime.evaluate' @{expression=(Get-MailSessionKeepAliveExpression);returnByValue=$true}
+  $keep=if(Test-ExtensionProbeTab $tabs[0]){Invoke-ExtensionProbeEvaluate $tabs[0] 'keepAlive' @{} 30}else{Invoke-EdgeCdp $tabs[0].webSocketDebuggerUrl 'Runtime.evaluate' @{expression=(Get-MailSessionKeepAliveExpression);returnByValue=$true}}
   if($null -ne $keep.result.value -and [string]$keep.result.value.code -cmatch '^[A-Z][A-Z0-9_]+$'){throw [string]$keep.result.value.code}
   [void](Select-ReceivedInbox $tabs[0])
   $operationStage='MAIL_READ'
