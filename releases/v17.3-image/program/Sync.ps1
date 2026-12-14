@@ -7,8 +7,10 @@
 # - 내부 PC는 보관해 둔 외부 연결 키로 서명을 확인한 묶음만 받습니다.
 
 $script:MailSyncLedgerLimit=3000
-$script:MailSyncListLimit=500
-$script:MailSyncSeenLimit=300
+# 직접 불러오기가 받는 최대 건수(1000)와 같게 둡니다. 더 작으면 미리 받은 묶음이 이미 받은 메일을 밀어냅니다.
+$script:MailSyncListLimit=1000
+# 묶음은 7일 동안만 유효하고 가장 짧은 주기는 5분이므로(7일에 최대 2016개) 그동안 받은 묶음 번호를 모두 기억합니다.
+$script:MailSyncSeenLimit=2500
 $script:MailSyncSignaturePrefix="EXMAIL-SYNC-V1`n"
 
 function ConvertTo-MailSyncSettings {
@@ -46,7 +48,7 @@ namespace MailTransfer {public static class IdleProbe {
 # ---- 외부 PC: 이미 보낸 메일 번호와 마지막 시도 기록 ----
 function Read-MailSyncLedger {
  param([string]$StateDirectory)
- $ledger=@{schemaVersion=1;paired=$false;sent=@();lastAttemptTicks=[long]0;lastSuccessTicks=[long]0;lastOutcome='';lastCount=0;ai=$null}
+ $ledger=@{schemaVersion=1;paired=$false;sent=@();lastAttemptTicks=[long]0;lastSuccessTicks=[long]0;lastOutcome='';lastCount=0;ai=$null;retry=@{}}
  $path=Join-Path $StateDirectory 'sync-state.json'
  if(-not(Test-Path -LiteralPath $path)){return $ledger}
  try{
@@ -61,6 +63,12 @@ function Read-MailSyncLedger {
   $n=0;if([int]::TryParse([string]$saved.lastCount,[ref]$n) -and $n -ge 0){$ledger.lastCount=$n}
   if([string]$saved.lastOutcome -cmatch '^[A-Za-z][A-Za-z0-9_]{0,60}$'){$ledger.lastOutcome=[string]$saved.lastOutcome}
   if($null -ne $saved.ai){try{$ledger.ai=ConvertTo-MailAiPreferences $saved.ai}catch{}}
+  if($null -ne $saved.retry){
+   foreach($property in @($saved.retry.PSObject.Properties)){
+    $n=0
+    if([string]$property.Name -cmatch '^\d{6,15}$' -and [int]::TryParse([string]$property.Value,[ref]$n) -and $n -ge 1 -and $n -le 9){$ledger.retry[[string]$property.Name]=$n}
+   }
+  }
  }catch{}
  return $ledger
 }
@@ -68,7 +76,28 @@ function Save-MailSyncLedger {
  param([string]$StateDirectory,$Ledger)
  $sent=@($Ledger.sent)
  if($sent.Count -gt $script:MailSyncLedgerLimit){$sent=@($sent[($sent.Count-$script:MailSyncLedgerLimit)..($sent.Count-1)])}
- Write-BridgeJson (Join-Path $StateDirectory 'sync-state.json') @{schemaVersion=1;paired=[bool]$Ledger.paired;sent=$sent;lastAttemptTicks=[string]$Ledger.lastAttemptTicks;lastSuccessTicks=[string]$Ledger.lastSuccessTicks;lastOutcome=[string]$Ledger.lastOutcome;lastCount=[int]$Ledger.lastCount;ai=$Ledger.ai}
+ # 다시 시도할 메일의 실패 횟수. 이미 보낸 메일은 지우고 200개까지만 둡니다.
+ $retry=@{}
+ if($Ledger.retry -is [hashtable]){
+  $done=@{};foreach($uid in $sent){$done[[string]$uid]=$true}
+  foreach($uid in @($Ledger.retry.Keys)){if(-not $done.ContainsKey([string]$uid) -and $retry.Count -lt 200){$retry[[string]$uid]=[int]$Ledger.retry[$uid]}}
+ }
+ Write-BridgeJson (Join-Path $StateDirectory 'sync-state.json') @{schemaVersion=1;paired=[bool]$Ledger.paired;sent=$sent;lastAttemptTicks=[string]$Ledger.lastAttemptTicks;lastSuccessTicks=[string]$Ledger.lastSuccessTicks;lastOutcome=[string]$Ledger.lastOutcome;lastCount=[int]$Ledger.lastCount;ai=$Ledger.ai;retry=$retry}
+}
+# 본문을 읽지 못한 메일은 다음 두 번의 동기화에서 다시 시도합니다. 세 번째에도 실패한 메일 번호만 돌려주고,
+# 그 메일은 자동 동기화에서 그만둡니다(직접 불러오기가 실패 사유를 보여 줍니다).
+function Update-MailSyncRetry {
+ param([string]$StateDirectory,[string[]]$SourceUids=@())
+ $giveUp=New-Object 'Collections.Generic.List[string]'
+ if(@($SourceUids).Count -lt 1){return @()}
+ $ledger=Read-MailSyncLedger $StateDirectory
+ foreach($uid in @($SourceUids)){
+  if([string]$uid -cnotmatch '^\d{6,15}$'){continue}
+  $n=[int]$ledger.retry[[string]$uid]+1
+  if($n -ge 3){$giveUp.Add([string]$uid);$ledger.retry.Remove([string]$uid)}else{$ledger.retry[[string]$uid]=$n}
+ }
+ Save-MailSyncLedger $StateDirectory $ledger
+ return @($giveUp.ToArray())
 }
 # 내부로 보낸 메일 번호를 기록합니다. 직접 요청으로 보낸 메일도 기록해 같은 메일을 다시 보내지 않습니다.
 function Add-MailSyncLedgerSent {
@@ -102,11 +131,22 @@ function Get-MailSyncOutcomeText {
   'SYNC_POSTPONED_PC_IN_USE' {return '자동 동기화: PC를 사용 중이라 다음으로 미뤘습니다.'}
   'SYNC_POSTPONED_REQUEST_WAITING' {return '자동 동기화: 내부 PC의 요청을 먼저 처리합니다.'}
   'SYNC_WEBMAIL_NOT_READY' {return '자동 동기화: 로그인된 웹메일 탭을 찾지 못했습니다.'}
+  'OPERATION_STEP_TIMEOUT' {return '자동 동기화: 응답이 없어 중지했습니다. 다음 차례에 다시 확인합니다.'}
   default {return ('자동 동기화를 마치지 못했습니다 ('+$Code+').')}
  }
 }
 
 # ---- 서명한 묶음 ----
+# 묶음에 적힌 시각을 틱으로 바꿉니다. PowerShell 7은 JSON의 시각 글자를 DateTime으로 바꿔 주고 5.1은 글자 그대로 둡니다.
+function Get-BridgeTimeTicks {
+ param($Value)
+ try{
+  if($Value -is [DateTime]){return [long]$Value.ToUniversalTime().Ticks}
+  $text=[string]$Value
+  if([string]::IsNullOrEmpty($text)){return [long]0}
+  return [long]([DateTime]::Parse($text,[Globalization.CultureInfo]::InvariantCulture,[Globalization.DateTimeStyles]::RoundtripKind)).ToUniversalTime().Ticks
+ }catch{return [long]0}
+}
 function Test-BridgePublicKeyXml {
  param([string]$Xml)
  if([string]::IsNullOrWhiteSpace($Xml) -or $Xml.Length -gt 4096 -or $Xml -match '<(?:D|P|Q|DP|DQ|InverseQ)>'){return $false}
@@ -154,7 +194,7 @@ function Read-MailSyncPacket {
   if($mail.subject -isnot [string] -or $mail.body -isnot [string] -or [string]$mail.sourceUid -cnotmatch '^\d{6,15}$'){throw 'SYNC_PACKET_INVALID'}
  }
  $order=@(foreach($uid in @($inner.order)){if([string]$uid -cmatch '^\d{6,15}$'){[string]$uid}})
- return @{requestId=[string]$inner.requestId;mails=$mails;order=$order}
+ return @{requestId=[string]$inner.requestId;mails=$mails;order=$order;createdTicks=$ticks}
 }
 
 # ---- 메일 목록 합치기(내부 PC) ----
@@ -172,8 +212,9 @@ function Set-UniqueMailIds {
  }
 }
 # 새로 받은 메일과 이미 가진 메일을 받은편지함 순서(order)대로 합칩니다.
+# -Older: 지금 목록보다 먼저 만들어진 묶음입니다. 지금 순서를 그대로 두고, 없는 메일만 그 묶음의 순서에 맞는 자리에 끼웁니다.
 function Join-MailLists {
- param($Existing,$Incoming,$Order,[switch]$KeepRest)
+ param($Existing,$Incoming,$Order,[switch]$KeepRest,[switch]$Older)
  $fresh=@{};$freshIds=@{}
  foreach($mail in @($Incoming)){if($null -ne $mail){$fresh[[string]$mail.sourceUid]=$mail;$freshIds[[string]$mail.id]=$true}}
  $cached=@{}
@@ -186,6 +227,37 @@ function Join-MailLists {
  # 이미 AI 요약이 있는 메일을 요약 없는 사본으로 덮어쓰지 않습니다.
  $pick={param($uid) if($cached.ContainsKey($uid) -and [string]$cached[$uid].ai.status -eq 'success' -and [string]$fresh[$uid].ai.status -ne 'success'){$cached[$uid]}else{$fresh[$uid]}}
  $list=New-Object 'Collections.Generic.List[object]';$placed=@{};$missing=0
+ if($Older){
+  foreach($mail in @($Existing)){
+   if($null -eq $mail){continue}
+   $uid=[string]$mail.sourceUid
+   if($uid){
+    if($placed.ContainsKey($uid)){continue}
+    $placed[$uid]=$true
+    if($fresh.ContainsKey($uid)){$list.Add((& $pick $uid))}else{$list.Add($mail)}
+   }
+   elseif($freshIds.ContainsKey([string]$mail.id)){continue}
+   else{$list.Add($mail)}
+  }
+  $sequence=New-Object 'Collections.Generic.List[string]';$listed=@{}
+  foreach($value in @(@($Order)+@($Incoming|Where-Object{$null -ne $_}|ForEach-Object{[string]$_.sourceUid}))){
+   $uid=[string]$value
+   if($uid -and -not $listed.ContainsKey($uid)){$listed[$uid]=$true;$sequence.Add($uid)}
+  }
+  $find={param($target) for($k=0;$k -lt $list.Count;$k++){if([string]$list[$k].sourceUid -ceq $target){return $k}};return -1}
+  for($i=$sequence.Count-1;$i -ge 0;$i--){
+   $uid=$sequence[$i]
+   if($placed.ContainsKey($uid) -or -not $fresh.ContainsKey($uid)){continue}
+   # 그 묶음에서 바로 아래에 있던 메일의 위, 없으면 바로 위에 있던 메일의 아래, 둘 다 없으면 맨 아래에 둡니다.
+   $at=-1
+   for($j=$i+1;$j -lt $sequence.Count -and $at -lt 0;$j++){if($placed.ContainsKey($sequence[$j])){$at=[int](& $find $sequence[$j])}}
+   if($at -lt 0){for($j=$i-1;$j -ge 0 -and $at -lt 0;$j--){if($placed.ContainsKey($sequence[$j])){$at=[int](& $find $sequence[$j]);if($at -ge 0){$at++}}}}
+   if($at -ge 0 -and $at -le $list.Count){$list.Insert($at,$fresh[$uid])}else{$list.Add($fresh[$uid])}
+   $placed[$uid]=$true
+  }
+  Set-UniqueMailIds $list
+  return @{mails=@($list.ToArray());added=$added;missing=0}
+ }
  foreach($value in @(@($Order)+@($Incoming|Where-Object{$null -ne $_}|ForEach-Object{[string]$_.sourceUid}))){
   $uid=[string]$value
   if(-not $uid -or $placed.ContainsKey($uid)){continue}
@@ -209,7 +281,7 @@ function Save-InternalMailCache {
  param($State,[string]$DataDirectory,[string]$FallbackId)
  $id=[string]$State.cacheRequestId
  if(-not(Test-BridgeId $id)){$id=$FallbackId;$State.cacheRequestId=$id}
- Write-BridgeJson (Join-Path $DataDirectory 'last-mail-result.json') @{schemaVersion=4;kind='mail-result';requestId=$id;createdAt=[DateTime]::UtcNow.ToString('o');status='success';mails=@($State.mails);failedMails=@($State.failedMails);aiSignature=[string]$State.resultAiSignature}
+ Write-BridgeJson (Join-Path $DataDirectory 'last-mail-result.json') @{schemaVersion=4;kind='mail-result';requestId=$id;createdAt=[DateTime]::UtcNow.ToString('o');status='success';mails=@($State.mails);failedMails=@($State.failedMails);aiSignature=[string]$State.resultAiSignature;orderTicks=[string]$State.orderTicks}
 }
 # 결과: merged | duplicate. 확인하지 못한 묶음은 예외를 던지고 목록을 바꾸지 않습니다.
 function Merge-InternalSyncPacket {
@@ -217,7 +289,11 @@ function Merge-InternalSyncPacket {
  $data=Read-MailSyncPacket $Packet ([string]$State.publicXml)
  $id=$data.requestId
  if(@($State.syncSeenIds) -ccontains $id){return @{result='duplicate';added=0}}
- $joined=Join-MailLists $State.mails $data.mails $data.order -KeepRest
+ # 수신 폴더의 파일은 만들어진 순서대로 읽히지 않습니다. 지금 목록의 순서를 정한 묶음보다 먼저 만들어진 묶음은
+ # 맨 위로 올리지 않고 제자리에 끼워 넣습니다.
+ $older=([long]$data.createdTicks -lt [long]$State.orderTicks)
+ $joined=if($older){Join-MailLists $State.mails $data.mails $data.order -Older}else{Join-MailLists $State.mails $data.mails $data.order -KeepRest}
+ if(-not $older){$State.orderTicks=[long]$data.createdTicks}
  $mails=@($joined.mails)
  if($mails.Count -gt $script:MailSyncListLimit){$mails=@($mails[0..($script:MailSyncListLimit-1)])}
  $State.mails=$mails
@@ -235,7 +311,7 @@ function Merge-InternalSyncPacket {
 function Read-InternalSyncSeen {
  param([string]$DataDirectory)
  try{
-  $saved=Read-BridgeJson (Join-Path $DataDirectory 'sync-inbox.json') 65536
+  $saved=Read-BridgeJson (Join-Path $DataDirectory 'sync-inbox.json') 262144
   if($saved.schemaVersion -eq 1){return @(foreach($id in @($saved.ids)){if(Test-BridgeId ([string]$id)){[string]$id}})}
  }catch{}
  return @()
@@ -264,7 +340,9 @@ function Get-ExternalSyncDecision {
  $ledger=Read-MailSyncLedger $State.stateDir
  if(-not $ledger.paired){return 'not-paired'}
  if($ledger.lastAttemptTicks -gt 0 -and $ledger.lastAttemptTicks -le $Now.Ticks){
-  $due=(New-Object DateTime -ArgumentList ([long]$ledger.lastAttemptTicks),([DateTimeKind]::Utc)).AddMinutes([int]$settings.intervalMinutes)
+  # 미룬 경우(PC 사용 중·내부 요청 우선)는 5분 뒤에, 그 밖에는 정해 둔 주기 뒤에 다시 확인합니다.
+  $wait=if([string]$ledger.lastOutcome -like 'SYNC_POSTPONED_*'){5}else{[int]$settings.intervalMinutes}
+  $due=(New-Object DateTime -ArgumentList ([long]$ledger.lastAttemptTicks),([DateTimeKind]::Utc)).AddMinutes($wait)
   if($Now -lt $due){$State.syncNextAt=$due;return 'waiting'}
  }
  $idle=Get-BridgeIdleState
@@ -295,23 +373,32 @@ function Update-ExternalSync {
  $State.syncDecision=$decision
  if($decision -eq 'start'){Start-ExternalSync $State $Now}
 }
-# 작업 프로세스가 끝난 뒤 호출합니다. 화면 전송이 연달아 실패하면 스스로 멈춥니다(자동으로 계속 다시 누르지 않음).
+# 작업 프로세스가 끝난 뒤 호출합니다. 화면 전송 실패나 응답 없음이 연달아 3번이면 스스로 멈춥니다(자동으로 계속 다시 누르지 않음).
 function Complete-ExternalSync {
  param($State,$Job,$Status,[DateTime]$Now=[DateTime]::UtcNow)
  try{if($Job.requestPath -and (Test-Path -LiteralPath $Job.requestPath)){[IO.File]::Delete([string]$Job.requestPath)}}catch{}
  $code=if($null -ne $Status -and $Status.phase -eq 'done'){[string]$Status.code}else{'WORKER_EXITED_NO_RESULT'}
+ # 응답이 없어 앱이 스스로 중지시킨 경우입니다. 사용자가 F4로 멈춘 것과 구분합니다.
+ $timedOut=($Job.watchdogAt -is [DateTime] -and $Job.watchdogAt -ne [DateTime]::MinValue)
+ if($timedOut){$code='OPERATION_STEP_TIMEOUT'}
  $State.syncLastAt=$Now;$State.syncLastCode=$code;$State.syncLastCount=$(if($null -ne $Status){[int]$Status.collectedCount}else{0})
- # 30분마다 도는 작업이라 기록 파일이 쌓이지 않게 지웁니다. 화면 전송이 실패했거나 작업이 비정상 종료한 경우만 진단용으로 남깁니다.
- if($null -ne $Status -and $Status.phase -eq 'done' -and [string]$Status.sendStatus -notin @('failed','uncertain') -and (Test-BridgeId ([string]$Job.requestId))){
-  foreach($path in @((Join-Path $State.stateDir ('worker-'+$Job.requestId+'.status.json')),(Join-Path $State.stateDir ('worker-'+$Job.requestId+'.trace.json')),(Join-Path (Join-Path $State.stateDir 'logs') ('MailTransfer-Trace-'+$Job.requestId+'.jsonl')))){
-   try{if(Test-Path -LiteralPath $path){[IO.File]::Delete($path)}}catch{}
+ # 30분마다 도는 작업이라 기록 파일이 쌓이지 않게 지웁니다. 화면 전송 실패, 예상하지 못한 오류, 비정상 종료는 진단용으로 남깁니다.
+ # 남기는 기록도 가장 최근에 실패한 한 번의 것만 둡니다.
+ $routine=(-not $timedOut -and $null -ne $Status -and $Status.phase -eq 'done' -and [string]$Status.sendStatus -notin @('failed','uncertain','error'))
+ if(Test-BridgeId ([string]$Job.requestId)){
+  $drop=[string]$Job.requestId
+  if(-not $routine){$drop=[string]$State.syncKeptRecordId;$State.syncKeptRecordId=[string]$Job.requestId}
+  if((Test-BridgeId $drop) -and ($routine -or $drop -cne [string]$Job.requestId)){
+   foreach($path in @((Join-Path $State.stateDir ('worker-'+$drop+'.status.json')),(Join-Path $State.stateDir ('worker-'+$drop+'.trace.json')),(Join-Path (Join-Path $State.stateDir 'logs') ('MailTransfer-Trace-'+$drop+'.jsonl')))){
+    try{if(Test-Path -LiteralPath $path){[IO.File]::Delete($path)}}catch{}
+   }
   }
  }
  if($code -in @('success','SYNC_NOTHING_NEW')){$State.syncFailures=0;return}
  if($code -in @('SYNC_POSTPONED_PC_IN_USE','SYNC_POSTPONED_REQUEST_WAITING')){$State.syncNextAt=$Now.AddMinutes(5);return}
- if($code -eq 'USER_ABORTED' -or $Job.stopRequested){$State.syncSuspended=$true;$State.syncLastCode='USER_ABORTED';return}
- # 로그인 만료처럼 화면 전송 전에 끝난 경우는 다음 차례에 다시 확인합니다.
- if($null -ne $Status -and [string]$Status.sendStatus -notin @('failed','uncertain')){return}
+ if(-not $timedOut -and ($code -eq 'USER_ABORTED' -or $Job.stopRequested)){$State.syncSuspended=$true;$State.syncLastCode='USER_ABORTED';return}
+ # 로그인 만료나 준비 단계 오류처럼 화면 전송 전에 끝난 경우는 세지 않고 다음 차례에 다시 확인합니다.
+ if(-not $timedOut -and $null -ne $Status -and $Status.phase -eq 'done' -and [string]$Status.sendStatus -notin @('failed','uncertain')){return}
  $State.syncFailures=[int]$State.syncFailures+1
  if($State.syncFailures -ge 3){$State.syncSuspended=$true}
 }
@@ -347,10 +434,12 @@ function Read-ExternalSyncMails {
   return @{kind='sync-skip';code=$code}
  }
  $mails=@($collection.mails);$failures=@($collection.failures)
- # 형식 문제로 읽지 못한 메일은 자동 동기화에서 다시 시도하지 않습니다(직접 불러오기가 실패 사유를 보여 줍니다).
- $giveUp=@(foreach($failure in $failures){
+ # 로그인·연결 문제로 읽지 못한 메일은 횟수를 세지 않고 다음에 다시 읽습니다. 그 밖의 실패는 일시적인 통신 오류일 수도
+ # 있으므로 두 번 더 시도하고, 세 번째에도 실패한 메일만 그만둡니다(직접 불러오기가 실패 사유를 보여 줍니다).
+ $counted=@(foreach($failure in $failures){
   if([string]$failure.sourceUid -and [string]$failure.code -notmatch '^(?:LOGIN_|WEBMAIL_|AUTHENTICATED_MAIL_PAGE_REQUIRED$|DEBUG_|EXTENSION_|MAIL_PAGE_HTTP_FAILED$|MAIL_PAGE_FETCH_TIMEOUT$|PROBE_RESULT_INVALID$)'){[string]$failure.sourceUid}
  })
+ $giveUp=@();try{$giveUp=@(Update-MailSyncRetry $StateDirectory $counted)}catch{}
  if($mails.Count -lt 1){
   if($giveUp.Count){try{Add-MailSyncLedgerSent $StateDirectory $giveUp}catch{}}
   $code=if($failures.Count -and $giveUp.Count -ne $failures.Count){[string]$failures[0].code}else{'SYNC_NOTHING_NEW'}

@@ -108,9 +108,11 @@ function Read-ExternalMailRequest {
   $collection=Read-PagedInboxMails $tabs[0] $count $filter $known
   $mails=@($collection.mails);$failures=@($collection.failures)
   $incremental=($known.Count -gt 0);$order=@($collection.order)
-  if($incremental-and$mails.Count-eq0-and$failures.Count-eq0-and$order.Count-ge1){
-   # 새 메일이 없습니다. 순서만 보내면 내부 PC가 가진 메일로 목록을 다시 만듭니다.
-   return @{schemaVersion=4;kind='mail-result';authenticated=$true;requestId=$Request.requestId;createdAt=[DateTime]::UtcNow.ToString('o');status='success';mails=@();failedMails=@();attemptedCount=0;collection=$filter;dateLimitReached=($collection.dateLimitReached-eq$true);incremental=$true;order=$order}
+  $heldInOrder=@($order|Where-Object{$known.ContainsKey([string]$_)}).Count
+  if($incremental-and$mails.Count-eq0-and$order.Count-ge1-and($failures.Count-eq0-or$heldInOrder-ge1)){
+   # 새로 읽은 메일이 없습니다. 순서만 보내면 내부 PC가 가진 메일로 목록을 다시 만듭니다.
+   # 새 메일을 읽지 못한 경우에도 내부 PC가 가진 메일은 그대로 보여 주고, 읽지 못한 메일만 실패로 알립니다.
+   return @{schemaVersion=4;kind='mail-result';authenticated=$true;requestId=$Request.requestId;createdAt=[DateTime]::UtcNow.ToString('o');status=$(if($failures.Count){'partial'}else{'success'});mails=@();failedMails=$failures;attemptedCount=$(if($failures.Count){$collection.attempted}else{0});collection=$filter;dateLimitReached=($collection.dateLimitReached-eq$true);incremental=$true;order=$order}
   }
   if($mails.Count-eq0-and$failures.Count-eq0-and$filter.mode-eq'range'){return @{schemaVersion=4;kind='mail-result';authenticated=$true;requestId=$Request.requestId;createdAt=[DateTime]::UtcNow.ToString('o');status='success';mails=@();failedMails=@();emptyRange=$true;collection=$filter;attemptedCount=0}}
   if($mails.Count -lt 1){

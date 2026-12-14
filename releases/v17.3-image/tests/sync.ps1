@@ -136,7 +136,7 @@ try{
  Remove-Item $stray
 
  # ---- 외부: 대역 웹메일 탭 ----
- $script:inboxIds=@('10000005','10000004','10000003');$script:sessionCode='';$script:bodyReads=New-Object Collections.Generic.List[string];$script:bodyBatches=New-Object Collections.Generic.List[int]
+ $script:failIds=@{};$script:inboxIds=@('10000005','10000004','10000003');$script:sessionCode='';$script:bodyReads=New-Object Collections.Generic.List[string];$script:bodyBatches=New-Object Collections.Generic.List[int]
  $mime="From: =?UTF-8?B?6rmA6rO87J6l?= <kim@ex.co.kr>`r`nTo: me@ex.co.kr`r`nSubject: =?UTF-8?B?7JiI7IKwIO2ajOydmA==?=`r`nDate: Mon, 14 Dec 2026 09:00:00 +0900`r`nMessage-ID: <mX@ex.co.kr>`r`nMIME-Version: 1.0`r`nContent-Type: text/plain; charset=UTF-8`r`n`r`n안녕하세요 예산 회의 안내입니다.`r`n"
  function global:Invoke-ExtensionProbe {param([string]$StateDirectory,[string]$Operation,[hashtable]$Arguments=@{},[int]$TimeoutSeconds=120)
   switch($Operation){
@@ -146,7 +146,7 @@ try{
    'read'{
     if($Arguments.options.idsOnly){return [pscustomobject]@{ok=$true;ids=@($script:inboxIds|Select-Object -First $Arguments.count);pagesRead=1}}
     $script:bodyBatches.Add(@($Arguments.options.ids).Count)
-    return [pscustomobject]@{ok=$true;sources=@(foreach($i in $Arguments.options.ids){$script:bodyReads.Add([string]$i);[pscustomobject]@{ok=$true;original=$mime.Replace('mX@',"m$i@")}})}
+    return [pscustomobject]@{ok=$true;sources=@(foreach($i in $Arguments.options.ids){$script:bodyReads.Add([string]$i);if($script:failIds.ContainsKey([string]$i)){[pscustomobject]@{ok=$false;code=$script:failIds[[string]$i]}}else{[pscustomobject]@{ok=$true;original=$mime.Replace('mX@',"m$i@")}}})}
    }
   }
  }
@@ -332,6 +332,140 @@ try{
  Complete-ExternalSync $state @{requestPath=''} ([pscustomobject]@{phase='done';code='SYNC_POSTPONED_PC_IN_USE';collectedCount=0;sendStatus='not-started'}) $later
  Check ($state.syncNextAt -eq $later.AddMinutes(5)) 'postponed sync retries in five minutes'
 
+ # ---- 독립 검토에서 나온 사례 ----
+ # (1) 증분 요청에서 새 메일 하나를 읽지 못해도, 가진 메일은 그대로 두고 그 메일만 실패로 알림
+ $script:inboxIds=@('40000005','40000004','40000003');$script:failIds=@{'40000005'='ORIGINAL_MAIL_TEXT_NOT_FOUND'}
+ $request=[pscustomobject]@{requestId=('a'*32);count=3;collection=$null;sealedCredential=$null;have=@('40000004','40000003')}
+ $result=Read-ExternalMailRequest $request (Join-Path $ext 'EdgeProfile') $null
+ Check ($result.status -ceq 'partial' -and $result.incremental -eq $true -and @($result.mails).Count -eq 0 -and @($result.failedMails).Count -eq 1 -and ($result.order -join ',') -ceq '40000005,40000004,40000003') "one unreadable new mail is a partial incremental result ($($result.status))"
+ $s=InternalState;$s.publicXml=$extPublic;$s.resultAiSignature='off'
+ $s.mails=@((NewMail '40000004'),(NewMail '40000003'))
+ Submit-InternalBridgeRequest $s 'refresh' '' '' $int '' 5;[void]$s.sendQueue.Dequeue()
+ $wireResult=@{schemaVersion=4;kind='mail-result';requestId=$s.pendingId;createdAt=[DateTime]::UtcNow.ToString('o');status=$result.status;authenticated=$true;mails=@();failedMails=@($result.failedMails);incremental=$true;order=@($result.order)}
+ Write-BridgeJson (Join-Path $intInbox ('MailTransfer-Result-'+$s.pendingId+'.txt')) $wireResult
+ Update-InternalBridgeInbox $s $intInbox $int
+ Check ((Uids $s.mails) -ceq '40000004,40000003' -and -not $s.busy -and $s.status -like '*1건은 가져오지 못했습니다*') "internal keeps held mails and reports the unreadable one ($($s.status))"
+ Invoke-BridgeExchangeCleanup $int $intInbox 'Internal'
+ $script:failIds=@{'40000005'='ORIGINAL_MAIL_TEXT_NOT_FOUND';'40000004'='ORIGINAL_MAIL_TEXT_NOT_FOUND';'40000003'='ORIGINAL_MAIL_TEXT_NOT_FOUND'}
+ $request.have=@('49999999')
+ $result=Read-ExternalMailRequest $request (Join-Path $ext 'EdgeProfile') $null
+ Check ($result.status -ceq 'failed' -and $null -eq $result.incremental) 'nothing held and nothing readable is still a failure'
+ $script:failIds=@{}
+
+ # (2) 수신 폴더에 쌓인 묶음을 만든 순서와 다르게 읽어도 목록 순서가 같음
+ $older=New-MailSyncPacket ([Guid]::NewGuid().ToString('N')) @((NewMail '10000007'),(NewMail '10000006'),(NewMail '10000005')) @('10000007','10000006','10000005','10000003','10000002') $extKey
+ Start-Sleep -Milliseconds 20
+ $newer=New-MailSyncPacket ([Guid]::NewGuid().ToString('N')) @((NewMail '10000009'),(NewMail '10000008')) @('10000009','10000008','10000007','10000006','10000005','10000003','10000002') $extKey
+ $wireOlder=($older|ConvertTo-Json -Depth 100 -Compress)|ConvertFrom-Json;$wireNewer=($newer|ConvertTo-Json -Depth 100 -Compress)|ConvertFrom-Json
+ $s=InternalState;$s.publicXml=$extPublic;$s.mails=@((NewMail '10000003'),(NewMail '10000002'))
+ [void](Merge-InternalSyncPacket $s $wireNewer $int);[void](Merge-InternalSyncPacket $s $wireOlder $int)
+ Check ((Uids $s.mails) -ceq '10000009,10000008,10000007,10000006,10000005,10000003,10000002') "packets read newest-first still end in inbox order ($(Uids $s.mails))"
+ $s=InternalState;$s.publicXml=$extPublic;$s.mails=@((NewMail '10000003'),(NewMail '10000002'))
+ [void](Merge-InternalSyncPacket $s $wireOlder $int);[void](Merge-InternalSyncPacket $s $wireNewer $int)
+ Check ((Uids $s.mails) -ceq '10000009,10000008,10000007,10000006,10000005,10000003,10000002') "packets read oldest-first end in inbox order ($(Uids $s.mails))"
+ $s=InternalState;$s.publicXml=$extPublic
+ [void](Merge-InternalSyncPacket $s $wireNewer $int);[void](Merge-InternalSyncPacket $s $wireOlder $int)
+ Check ((Uids $s.mails) -ceq '10000009,10000008,10000007,10000006,10000005') "older packet lands below the newer one on an empty list ($(Uids $s.mails))"
+ $joined=Join-MailLists @((NewMail '10000009'),(NewMail '10000007'),(NewMail '10000002'),(NewMail '10000001')) @((NewMail '10000006'),(NewMail '10000005')) @('10000007','10000006','10000005') -Older
+ Check ((Uids $joined.mails) -ceq '10000009,10000007,10000006,10000005,10000002,10000001' -and $joined.added -eq 2) "older mails go right below their neighbour ($(Uids $joined.mails))"
+ Check ((Read-BridgeJson (Join-Path $int 'last-mail-result.json')).orderTicks -match '^\d{15,}$') 'list order time saved with the cache'
+
+ # (4) 미리 받은 묶음이 이미 받은 메일을 밀어내지 않음(직접 불러오기 한도 1000건과 같음)
+ $s=InternalState;$s.publicXml=$extPublic;$s.mails=@(1..800|ForEach-Object{NewMail ([string](50000000+$_))})
+ $one=($(New-MailSyncPacket ([Guid]::NewGuid().ToString('N')) @((NewMail '59999999')) @('59999999') $extKey)|ConvertTo-Json -Depth 100 -Compress)|ConvertFrom-Json
+ [void](Merge-InternalSyncPacket $s $one $int)
+ Check ($s.mails.Count -eq 801 -and [string]$s.mails[0].sourceUid -ceq '59999999') "sync merge keeps all 800 held mails ($($s.mails.Count))"
+
+ # (5) 요약 개수 한도로 요약하지 않은 메일은 가진 것으로 봄(다시 읽지 않음)
+ $aiPrefs=[pscustomobject]@{enabled=$true;provider='gemini';extractSchedule=$true;maxCount=2}
+ $s=InternalState;$s.resultAiSignature=Get-MailAiSignature $aiPrefs
+ $limited=NewMail '10000001';$limited|Add-Member -NotePropertyName ai -NotePropertyValue ([pscustomobject]@{status='not-requested';error='AI_LIMIT'})
+ $failedAi=NewMail '10000000';$failedAi|Add-Member -NotePropertyName ai -NotePropertyValue ([pscustomobject]@{status='failed';error='AI_TIMEOUT'})
+ $s.mails=@((NewMail '10000003' '제목' 'success'),(NewMail '10000002' '제목' 'success'),$limited,$failedAi)
+ Check ((@(Get-InternalKnownMailIds $s $aiPrefs) -join ',') -ceq '10000003,10000002,10000001') 'mails skipped by the AI count limit count as held; failed summaries are re-read'
+
+ # (9) 이미 받은 자동 동기화 묶음보다 먼저 만들어진 직접 응답이 늦게 읽혀도 메일이 빠지지 않음
+ $s=InternalState;$s.publicXml=$extPublic;$s.resultAiSignature='off'
+ $s.mails=@((NewMail '10000004'),(NewMail '10000003'),(NewMail '10000001'))
+ Submit-InternalBridgeRequest $s 'refresh' '' '' $int '' 5;[void]$s.sendQueue.Dequeue()
+ $directAt=[DateTime]::UtcNow.ToString('o')
+ Start-Sleep -Milliseconds 20
+ $pushed=($(New-MailSyncPacket ([Guid]::NewGuid().ToString('N')) @((NewMail '10000006')) @('10000006','10000005','10000004','10000003','10000001') $extKey)|ConvertTo-Json -Depth 100 -Compress)|ConvertFrom-Json
+ [void](Merge-InternalSyncPacket $s $pushed $int)
+ Write-BridgeJson (Join-Path $intInbox ('MailTransfer-Result-'+$s.pendingId+'.txt')) @{schemaVersion=4;kind='mail-result';requestId=$s.pendingId;createdAt=$directAt;status='success';authenticated=$true;mails=@((NewMail '10000005'));failedMails=@();incremental=$true;order=@('10000005','10000004','10000003','10000001')}
+ Update-InternalBridgeInbox $s $intInbox $int
+ Check ((Uids $s.mails) -ceq '10000006,10000005,10000004,10000003,10000001' -and -not $s.busy) "late direct result keeps the newer pre-synced mail ($(Uids $s.mails))"
+ Invoke-BridgeExchangeCleanup $int $intInbox 'Internal'
+ Check ((Get-BridgeTimeTicks '2026-12-14T00:00:00.0000000Z') -eq (New-Object DateTime 2026,12,14,0,0,0,([DateTimeKind]::Utc)).Ticks -and (Get-BridgeTimeTicks '') -eq 0 -and (Get-BridgeTimeTicks 'x') -eq 0) 'packet time parsed from text'
+ $s.orderTicks=[long]5;Set-InternalPublicKey $s $otherKey.ToXmlString($false)
+ Check ($s.orderTicks -eq 0) 'a changed external key restarts the list order clock'
+ Set-InternalPublicKey $s ''
+
+ # (10) 받은 묶음 번호는 유효 기간(7일) 동안 올 수 있는 개수만큼 기억
+ $s=InternalState;$s.publicXml=$extPublic;$s.syncSeenIds=@(1..2100|ForEach-Object{[Guid]::NewGuid().ToString('N')})
+ [void](Merge-InternalSyncPacket $s $wireOlder $int)
+ $s.syncSeenIds=@(@($s.syncSeenIds)+@(1..300|ForEach-Object{[Guid]::NewGuid().ToString('N')}))
+ Check ((Merge-InternalSyncPacket $s $wireOlder $int).result -ceq 'duplicate') 'an old packet is still refused after 300 newer ones'
+ Check (@(Read-InternalSyncSeen $int).Count -eq 2101) 'long seen list survives a restart'
+ Remove-Item (Join-Path $int 'sync-inbox.json'),(Join-Path $int 'last-mail-result.json') -ErrorAction SilentlyContinue
+
+ # (3) 일시적인 읽기 실패는 다음 동기화에서 다시 시도, 세 번 실패하면 그만둠
+ $script:sendError='';$script:idle=@{seconds=600;locked=$false}
+ Add-MailSyncLedgerSent $ext @('40000001')
+ $script:inboxIds=@('40000002','40000001');$script:failIds=@{'40000002'='DIRECT_PAGE_READ_FAILED'}
+ $syncRequest.requestId=[Guid]::NewGuid().ToString('N')
+ $outcome=Invoke-ExternalSyncJob $syncRequest $ext $extInbox 'config'
+ $ledger=Read-MailSyncLedger $ext
+ Check ($outcome.code -ceq 'DIRECT_PAGE_READ_FAILED' -and $ledger.sent -cnotcontains '40000002' -and $ledger.retry['40000002'] -eq 1) "a failed body read is retried, not recorded as sent ($($outcome.code))"
+ $script:failIds=@{};$syncRequest.requestId=[Guid]::NewGuid().ToString('N')
+ $outcome=Invoke-ExternalSyncJob $syncRequest $ext $extInbox 'config'
+ $ledger=Read-MailSyncLedger $ext
+ Check ($outcome.code -ceq 'success' -and $ledger.sent -ccontains '40000002' -and -not $ledger.retry.ContainsKey('40000002')) 'the retry succeeds and clears its counter'
+ $script:inboxIds=@('40000003')+$script:inboxIds;$script:failIds=@{'40000003'='ORIGINAL_MAIL_TEXT_NOT_FOUND'}
+ $codes=@(foreach($n in 1..3){$syncRequest.requestId=[Guid]::NewGuid().ToString('N');(Invoke-ExternalSyncJob $syncRequest $ext $extInbox 'config').code})
+ Check (($codes -join ',') -ceq 'ORIGINAL_MAIL_TEXT_NOT_FOUND,ORIGINAL_MAIL_TEXT_NOT_FOUND,SYNC_NOTHING_NEW' -and (Read-MailSyncLedger $ext).sent -ccontains '40000003') "an unreadable mail is given up after three tries ($($codes -join ','))"
+ $script:inboxIds=@('40000004')+$script:inboxIds;$script:failIds=@{'40000004'='WEBMAIL_SESSION_EXPIRED'}
+ foreach($n in 1..4){$syncRequest.requestId=[Guid]::NewGuid().ToString('N');[void](Invoke-ExternalSyncJob $syncRequest $ext $extInbox 'config')}
+ $ledger=Read-MailSyncLedger $ext
+ Check ($ledger.sent -cnotcontains '40000004' -and -not $ledger.retry.ContainsKey('40000004')) 'login or connection failures never give a mail up'
+ $script:failIds=@{}
+ Invoke-BridgeExchangeCleanup $int $intInbox 'Internal'
+ Get-ChildItem -LiteralPath $intInbox -Filter 'MailTransfer-Result-*.txt'|Remove-Item -Force
+
+ # (6) 미룬 동기화는 주기가 아니라 5분 뒤에 다시 확인
+ $state=New-ExternalBridgeState;$state.stateDir=$ext;$state.inbox=$extInbox;$state.config='config';$state.transferReady=$true
+ $base=[DateTime]::UtcNow.AddHours(3)
+ $postponed=Read-MailSyncLedger $ext;$postponed.paired=$true;$postponed.lastAttemptTicks=$base.Ticks;$postponed.lastOutcome='SYNC_POSTPONED_PC_IN_USE';Save-MailSyncLedger $ext $postponed
+ Set-ExternalSyncSettings $state ([pscustomobject]@{enabled=$true;intervalMinutes=30;idleMinutes=3;count=20}) $base.AddMinutes(4)
+ Check ((Get-ExternalSyncDecision $state $base.AddMinutes(4)) -ceq 'waiting' -and $state.syncNextAt -eq $base.AddMinutes(5)) 'postponed sync waits five minutes'
+ Set-ExternalSyncSettings $state ([pscustomobject]@{enabled=$true;intervalMinutes=30;idleMinutes=3;count=20}) $base.AddMinutes(6)
+ Check ((Get-ExternalSyncDecision $state $base.AddMinutes(6)) -ceq 'start') 'postponed sync is due again after five minutes, not a full interval'
+ $postponed.lastOutcome='success';Save-MailSyncLedger $ext $postponed
+ Check ((Get-ExternalSyncDecision $state $base.AddMinutes(6)) -ceq 'waiting' -and $state.syncNextAt -eq $base.AddMinutes(30)) 'a finished sync still waits the full interval'
+
+ # (7) 응답 없음으로 앱이 중지시킨 것은 F4 중지로 보지 않고 실패 1회로 셈
+ $state.syncSuspended=$false;$state.syncFailures=0
+ Complete-ExternalSync $state @{requestPath='';stopRequested=$true;watchdogAt=$base} ([pscustomobject]@{phase='done';code='USER_ABORTED';collectedCount=0;sendStatus='failed'}) $base
+ Check (-not $state.syncSuspended -and $state.syncFailures -eq 1 -and $state.syncLastCode -ceq 'OPERATION_STEP_TIMEOUT') "one timeout does not suspend sync ($($state.syncLastCode))"
+ Complete-ExternalSync $state @{requestPath='';stopRequested=$true;watchdogAt=$base} $null $base
+ Complete-ExternalSync $state @{requestPath='';stopRequested=$true;watchdogAt=$base} $null $base
+ Check ($state.syncSuspended -and $state.syncLastCode -ceq 'OPERATION_STEP_TIMEOUT') 'three timeouts in a row suspend sync'
+
+ # (8) 화면 전송 전에 난 오류는 전송 실패로 세지 않고, 기록은 진단용으로 남김
+ $state.syncSuspended=$false;$state.syncFailures=0
+ $errorId=[Guid]::NewGuid().ToString('N')
+ $records=@((Join-Path $ext "worker-$errorId.status.json"),(Join-Path $ext "worker-$errorId.trace.json"))
+ foreach($record in $records){Set-Content -LiteralPath $record -Value '{}'}
+ foreach($n in 1..4){Complete-ExternalSync $state @{requestPath='';requestId=$errorId} ([pscustomobject]@{phase='done';code='ANOTHER_INPUT_GUARD_IS_RUNNING';collectedCount=0;sendStatus='error'}) $base}
+ Check (-not $state.syncSuspended -and $state.syncFailures -eq 0 -and @($records|Where-Object{Test-Path $_}).Count -eq 2) 'errors before the transfer are not counted as transfer failures and keep their records'
+ $nextId=[Guid]::NewGuid().ToString('N');Set-Content -LiteralPath (Join-Path $ext "worker-$nextId.status.json") -Value '{}'
+ Complete-ExternalSync $state @{requestPath='';requestId=$nextId} ([pscustomobject]@{phase='done';code='CLICK_TARGET_NOT_UNIQUE';collectedCount=0;sendStatus='failed'}) $base
+ Check (@($records|Where-Object{Test-Path $_}).Count -eq 0 -and (Test-Path (Join-Path $ext "worker-$nextId.status.json"))) 'only the latest failed run keeps its records'
+ Check ((Get-Content -Raw (Join-Path $program 'External-Worker.ps1')) -match "workerSync -and \`$script:workerSendStatus -eq 'not-started'\)\{'error'\}") 'worker reports pre-transfer sync errors separately'
+
+ # (11) 자동 동기화는 전용 웹메일 창 상태 표시를 바꾸지 않음
+ Check ((Get-Content -Raw (Join-Path $program 'Start-Bridge.ps1')) -match "if\(-not \`$State\.active\.sync\)\{\s+if\(\`$status\.phase-in@\('authenticating','collecting','summarizing'\)\)") 'sync does not touch the dedicated browser status'
+
  # ---- 확장프로그램 폴링 응답: 설정 반영, fast 표시 ----
  $app=@{role='External';external=(New-ExternalBridgeState);stateDir=$ext;setupActive=$false}
  $app.external.stateDir=$ext
@@ -350,4 +484,4 @@ try{
  Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue
 }
 if($failures.Count){Write-Host ("FAILED {0}: {1}" -f $failures.Count,($failures -join '; '));exit 1}
-Write-Host 'PASS speed-up: signed sync packet, ledger, idle/lock/pairing schedule, suspend rules, internal merge/dedupe/forgery refusal, saved connection key, incremental refresh (have/order), stale-key recovery, inbox re-parse skip, extension batch size and fast poll'
+Write-Host 'PASS speed-up (incl. review cases: partial incremental, out-of-order packets, retry counter, 5-minute postpone, timeout vs F4): signed sync packet, ledger, idle/lock/pairing schedule, suspend rules, internal merge/dedupe/forgery refusal, saved connection key, incremental refresh (have/order), stale-key recovery, inbox re-parse skip, extension batch size and fast poll'

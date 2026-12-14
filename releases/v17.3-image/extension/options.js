@@ -30,6 +30,7 @@ const SYNC_RESULT = {
   SYNC_POSTPONED_REQUEST_WAITING: () => '내부 PC 요청을 먼저 처리함',
   SYNC_WEBMAIL_NOT_READY: () => '로그인된 메일 화면 탭을 찾지 못함',
   USER_ABORTED: () => 'F4로 중지함',
+  OPERATION_STEP_TIMEOUT: () => '응답이 없어 중지함(다음 차례에 다시 확인)',
 };
 
 function mark(el, ok, text) { el.textContent = text; el.className = ok ? 'ok' : 'bad'; }

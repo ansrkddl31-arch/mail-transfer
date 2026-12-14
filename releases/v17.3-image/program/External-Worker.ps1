@@ -12,7 +12,7 @@ Set-OperationStep 'WORKER_IMPORT' 45
 $workerStateDirectory=$StateDirectory;$workerInbox=$Inbox
 . (Join-Path $root 'Start-External.ps1') -LibraryOnly
 $StateDirectory=$workerStateDirectory;$Inbox=$workerInbox
-$script:workerAiInfo=$null;$script:workerCollectionStatus='not-started';$script:workerCollectedCount=0;$script:workerCollectionError='';$script:workerCollectionDetails=@{};$script:workerFailedCount=0;$script:workerCollectionFailures=@();$script:workerResultPath='';$script:workerSendStatus='not-started'
+$script:workerAiInfo=$null;$script:workerCollectionStatus='not-started';$script:workerCollectedCount=0;$script:workerCollectionError='';$script:workerCollectionDetails=@{};$script:workerFailedCount=0;$script:workerCollectionFailures=@();$script:workerResultPath='';$script:workerSendStatus='not-started';$script:workerSync=$false
 function Write-WorkerStatus { param([string]$Phase,[string]$Status,[string]$Code='') try{ Write-BridgeJson $StatusFile @{aiInfo=$script:workerAiInfo;phase=$Phase;status=$Status;code=$Code;collectionStatus=$script:workerCollectionStatus;collectedCount=$script:workerCollectedCount;failedCount=$script:workerFailedCount;collectionFailures=$script:workerCollectionFailures;collectionError=$script:workerCollectionError;collectionDetails=$script:workerCollectionDetails;resultFile=$script:workerResultPath;sendStatus=$script:workerSendStatus;inputLocked=$(if(('MailTransfer.InputGuard'-as[type])){[MailTransfer.InputGuard]::Locked}else{$false});operationPhase=$(if(('MailTransfer.InputGuard'-as[type])){[MailTransfer.InputGuard]::Phase}else{''});at=[DateTime]::UtcNow.ToString('o')} }catch{} }
 try{
  Set-OperationStep 'REQUEST_READ' 15
@@ -25,6 +25,7 @@ try{
  $id=[string]$packet.requestId
  if(-not (Test-BridgeId $id)){throw 'REQUEST_ID_INVALID'}
  if($packet.kind -eq 'sync-request'){
+  $script:workerSync=$true
   # 자동 동기화: 내부 요청 없이, 새 메일만 미리 보냅니다(Sync.ps1). 새 메일이 없으면 화면을 건드리지 않습니다.
   Write-WorkerStatus 'collecting' '자동 동기화: 새 메일을 확인합니다. 마우스·키보드 사용 가능 · F4 중지'
   $sync=Invoke-ExternalSyncJob $packet $StateDirectory $Inbox $Configuration
@@ -104,7 +105,8 @@ try{
 }catch{
  $code=$_.Exception.Message;if($code -cnotmatch '^[A-Z][A-Z0-9_]+$'){$code=$_.Exception.GetType().Name}
  Complete-OperationTrace $code
- $script:workerSendStatus=if($code -eq 'TRANSFER_SUBMITTED_UNCONFIRMED'){'uncertain'}else{'failed'}
+ # 자동 동기화가 화면 전송을 시작하기 전에 멈춘 경우는 전송 실패로 세지 않습니다('error').
+ $script:workerSendStatus=if($code -eq 'TRANSFER_SUBMITTED_UNCONFIRMED'){'uncertain'}elseif($script:workerSync -and $script:workerSendStatus -eq 'not-started'){'error'}else{'failed'}
  $message=if(Get-Command Get-BridgeSendFailureMessage -ErrorAction SilentlyContinue){Get-BridgeSendFailureMessage $code}else{$code}
  $summary=if($script:workerCollectionStatus -eq 'partial'){'메일 '+$script:workerCollectedCount+'건 수집 · '+$script:workerFailedCount+'건 실패 · '}elseif($script:workerCollectionStatus -eq 'success'){'메일 '+$script:workerCollectedCount+'건 수집 완료 · ' }elseif($script:workerCollectionStatus -eq 'failed'){'메일 수집 실패 ('+$script:workerCollectionError+') · '}else{''}
  Write-WorkerStatus 'done' ($summary+'처리 실패: '+$message) $code

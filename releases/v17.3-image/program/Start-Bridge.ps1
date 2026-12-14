@@ -19,7 +19,7 @@ function Get-DefaultInbox { param([string]$Role) if($Role -eq 'External'){'C:\FT
 
 # ---- External role: one worker process per request; UI reflects its JSON status ----
 function New-ExternalBridgeState {
- return @{role='External';inbox='';stateDir='';config='';seen=@{};active=$null;status='외부 수집 대기 중입니다. 내부 PC에서 요청이 오면 자동으로 처리합니다.';phase='idle';lastResult='';lastAt=$null;transferReady=$false;configured=$true;monitorStatus='waiting';operationTrace=$null;release='bridge-v17.3';inputLocked=$false;operationPhase='';collectionStatus='not-started';collectedCount=0;failedCount=0;collectionError='';sendStage='';sendError='';browserStartupPending=$false;browserStatus='waiting';browserCode='';browserStartupProcess=$null;browserStartedAt=[DateTime]::MinValue;sync=$null;syncSettingsAt=[DateTime]::MinValue;syncNextAt=[DateTime]::MinValue;syncCheckedAt=[DateTime]::MinValue;syncDecision='disabled';syncSuspended=$false;syncFailures=0;syncLastAt=[DateTime]::MinValue;syncLastCode='';syncLastCount=0;heartbeatAt=[DateTime]::MinValue}
+ return @{role='External';inbox='';stateDir='';config='';seen=@{};active=$null;status='외부 수집 대기 중입니다. 내부 PC에서 요청이 오면 자동으로 처리합니다.';phase='idle';lastResult='';lastAt=$null;transferReady=$false;configured=$true;monitorStatus='waiting';operationTrace=$null;release='bridge-v17.3';inputLocked=$false;operationPhase='';collectionStatus='not-started';collectedCount=0;failedCount=0;collectionError='';sendStage='';sendError='';browserStartupPending=$false;browserStatus='waiting';browserCode='';browserStartupProcess=$null;browserStartedAt=[DateTime]::MinValue;sync=$null;syncSettingsAt=[DateTime]::MinValue;syncNextAt=[DateTime]::MinValue;syncCheckedAt=[DateTime]::MinValue;syncDecision='disabled';syncSuspended=$false;syncFailures=0;syncLastAt=[DateTime]::MinValue;syncLastCode='';syncLastCount=0;syncKeptRecordId='';heartbeatAt=[DateTime]::MinValue}
 }
 function Start-ExternalWebmailWindow {
  param($State)
@@ -65,9 +65,12 @@ function Update-ExternalBridge {
   $status=$null;try{$status=Read-BridgeJson $State.active.statusFile}catch{}
   if($null -ne $status){
    $State.phase=[string]$status.phase;$State.status=Get-ExternalPhaseText ([string]$status.phase) ([string]$status.status)
+   # 자동 동기화는 확장프로그램 탭만 쓰므로 전용 웹메일 창의 상태 표시는 바꾸지 않습니다.
+   if(-not $State.active.sync){
    if($status.phase-in@('authenticating','collecting','summarizing')){$State.browserStatus='in-use';$State.browserCode=''}
    if($status.collectionStatus-in@('success','partial')){$State.browserStatus='ready';$State.browserCode=''}
    if($status.collectionStatus-eq'failed'-and$status.collectionError-match'^(LOGIN_|WEBMAIL_LOGIN_|WEBMAIL_SESSION_)'){$State.browserStatus='failed';$State.browserCode=[string]$status.collectionError}
+   }
    $State.inputLocked=[bool]$status.inputLocked;$State.operationPhase=[string]$status.operationPhase;
    $State.collectionStatus=[string]$status.collectionStatus;$State.collectedCount=[int]$status.collectedCount;$State.failedCount=[int]$status.failedCount;$State.collectionError=[string]$status.collectionError
    $progressFile=Join-Path (Join-Path $State.stateDir 'outbox') ('MailTransfer-Result-'+$State.active.requestId+'.send.progress.json')
@@ -144,7 +147,7 @@ function Set-BridgeRole {
   $state.transferReady=Test-BridgeTransferReady $state.transferConfiguration
   if(-not $state.transferReady){$state.status='자료교환 이미지 모듈을 확인하지 못했습니다. 새 설치 파일을 다시 실행하세요.'}
   $cache=Join-Path $stateDir 'last-mail-result.json'
-  if(Test-Path -LiteralPath $cache){try{$cached=Read-BridgeJson $cache;$state.mails=@($cached.mails);$state.failedMails=@($cached.failedMails|Where-Object{$null-ne$_});$state.updatedAt=(Get-Item -LiteralPath $cache).LastWriteTime.ToString('yyyy-MM-dd HH:mm');$state.cacheRequestId=[string]$cached.requestId;$state.resultAiSignature=[string]$cached.aiSignature}catch{}}
+  if(Test-Path -LiteralPath $cache){try{$cached=Read-BridgeJson $cache;$state.mails=@($cached.mails);$state.failedMails=@($cached.failedMails|Where-Object{$null-ne$_});$state.updatedAt=(Get-Item -LiteralPath $cache).LastWriteTime.ToString('yyyy-MM-dd HH:mm');$state.cacheRequestId=[string]$cached.requestId;$state.resultAiSignature=[string]$cached.aiSignature;$orderTicks=[long]0;if([long]::TryParse([string]$cached.orderTicks,[ref]$orderTicks) -and $orderTicks -gt 0){$state.orderTicks=$orderTicks}}catch{}}
   # 보관해 둔 외부 연결 키와 자동 동기화 수신 기록을 불러옵니다.
   $state.publicXml=Read-InternalPublicKey $stateDir
   $state.syncSeenIds=@(Read-InternalSyncSeen $stateDir)

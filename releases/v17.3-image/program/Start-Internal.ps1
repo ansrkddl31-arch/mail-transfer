@@ -6,11 +6,13 @@ $bridgeLibraryMode=$LibraryOnly
 . (Join-Path $PSScriptRoot 'Collector.ps1') -LibraryOnly
 $LibraryOnly=$bridgeLibraryMode
 function New-InternalBridgeState {
- return @{collectAfterConnect=$false;connectionResetPending=$false;connectionResetAt=[DateTime]::MinValue;connectionResetId='';connectionResetReconnect=$false;collectionFilter=(Get-DefaultMailCollectionFilter);activeFilter=(Get-DefaultMailCollectionFilter);aiPreferences=(Get-DefaultMailAiPreferences);publicXml=$null;keyRequestId=$null;lastKeyAt=[DateTime]::MinValue;pendingId=$null;pendingAt=[DateTime]::MinValue;status='로그인하고 불러오기를 누르면 연결 준비부터 메일 수집까지 진행합니다.';busy=$false;loginNeeded=$false;loginError='';sessionReady=$false;mails=@();failedMails=@();seen=@{};inbox='';configurationFile='';configured=$true;transferReady=$true;updatedAt=$null;connecting=$false;connectionAttempted=$false;monitorStatus='waiting';release='internal-v17.3';activeCount=100;attachments=@{};attachmentDataDirectory='';transferConfiguration='';sendQueue=(New-Object 'System.Collections.Generic.Queue[object]');activeSend=$null;sending=$false;lastCount=100;inboxSkip=@{};syncDeferred=@{};syncSeenIds=@();cacheRequestId='';resultAiSignature='';pendingAiSignature=''}
+ return @{collectAfterConnect=$false;connectionResetPending=$false;connectionResetAt=[DateTime]::MinValue;connectionResetId='';connectionResetReconnect=$false;collectionFilter=(Get-DefaultMailCollectionFilter);activeFilter=(Get-DefaultMailCollectionFilter);aiPreferences=(Get-DefaultMailAiPreferences);publicXml=$null;keyRequestId=$null;lastKeyAt=[DateTime]::MinValue;pendingId=$null;pendingAt=[DateTime]::MinValue;status='로그인하고 불러오기를 누르면 연결 준비부터 메일 수집까지 진행합니다.';busy=$false;loginNeeded=$false;loginError='';sessionReady=$false;mails=@();failedMails=@();seen=@{};inbox='';configurationFile='';configured=$true;transferReady=$true;updatedAt=$null;connecting=$false;connectionAttempted=$false;monitorStatus='waiting';release='internal-v17.3';activeCount=100;attachments=@{};attachmentDataDirectory='';transferConfiguration='';sendQueue=(New-Object 'System.Collections.Generic.Queue[object]');activeSend=$null;sending=$false;lastCount=100;inboxSkip=@{};syncDeferred=@{};syncSeenIds=@();orderTicks=[long]0;cacheRequestId='';resultAiSignature='';pendingAiSignature=''}
 }
 # 외부 PC의 연결 키(공개키)를 보관합니다. 앱을 다시 켤 때마다 연결 준비 왕복을 반복하지 않기 위한 것입니다.
 function Set-InternalPublicKey {
  param($State,[string]$Xml)
+ # 목록 순서의 기준 시각은 외부 PC의 시계입니다. 외부 PC(키)가 바뀌면 처음부터 다시 맞춥니다.
+ if([string]$State.publicXml -cne [string]$Xml){$State.orderTicks=[long]0}
  $State.publicXml=$(if([string]::IsNullOrEmpty($Xml)){$null}else{$Xml})
  if($null -ne $State.publicXml){
   # 키가 없어 미뤄 둔 자동 동기화 묶음을 다시 확인합니다.
@@ -49,7 +51,8 @@ function Get-InternalKnownMailIds {
   $uid=[string]$mail.sourceUid
   if($uid -cnotmatch '^\d{6,15}$' -or $seen.ContainsKey($uid)){continue}
   if($mail.subject -isnot [string] -or $mail.body -isnot [string]){continue}
-  if($signature -ne 'off' -and [string]$mail.ai.status -ne 'success'){continue}
+  # 요약 개수 한도 때문에 요약하지 않은 메일(AI_LIMIT)은 가진 것으로 봅니다. 빼면 새로고침할 때마다 다시 읽고 요약 대상이 늘어납니다.
+  if($signature -ne 'off' -and [string]$mail.ai.status -ne 'success' -and [string]$mail.ai.error -cne 'AI_LIMIT'){continue}
   $seen[$uid]=$true;$ids.Add($uid)
   if($ids.Count -ge 1000){break}
  }
@@ -163,15 +166,20 @@ function Update-InternalBridgeInbox {
     foreach($mail in @($packet.mails)){if($mail.subject -isnot [string] -or $mail.body -isnot [string]){$valid=$false}}
     if(-not $valid){continue}
     $State.failedMails=@($packet.failedMails|Where-Object{$null-ne$_});$freshNote=''
+    $resultTicks=Get-BridgeTimeTicks $packet.createdAt
     if($incremental){
      # 외부 PC는 새 메일만 보냈습니다. 이미 가진 메일과 받은편지함 순서대로 합칩니다.
-     $joined=Join-MailLists $State.mails $packet.mails $packet.order
+     # 이 응답보다 나중에 만들어진 자동 동기화 묶음을 이미 받았으면, 그 메일이 빠지지 않게 지금 순서에 끼워 넣습니다.
+     $late=($resultTicks -gt 0 -and $resultTicks -lt [long]$State.orderTicks)
+     $joined=if($late){Join-MailLists $State.mails $packet.mails $packet.order -Older}else{Join-MailLists $State.mails $packet.mails $packet.order}
      $State.mails=@($joined.mails);$freshNote=(' (새 메일 {0}건)' -f @($packet.mails).Count)
      $State.resultAiSignature=$(if($joined.missing -gt 0){''}else{[string]$State.pendingAiSignature})
      $packet.mails=@($State.mails);$packet.incremental=$false
     }else{$State.mails=@($packet.mails);$State.resultAiSignature=[string]$State.pendingAiSignature}
     $State.cacheRequestId=$id
+    if($resultTicks -gt [long]$State.orderTicks){$State.orderTicks=$resultTicks}
     $packet|Add-Member -NotePropertyName aiSignature -NotePropertyValue ([string]$State.resultAiSignature) -Force
+    $packet|Add-Member -NotePropertyName orderTicks -NotePropertyValue ([string]$State.orderTicks) -Force
     $State.updatedAt=[DateTime]::Now.ToString('yyyy-MM-dd HH:mm');$State.status=('메일 {0}건을 가져왔습니다.' -f $State.mails.Count)+$freshNote;$State.loginNeeded=$false
     if($packet.status -eq 'partial'){$State.status=('메일 {0}건을 가져왔습니다{2}. {1}건은 가져오지 못했습니다.' -f $State.mails.Count,$State.failedMails.Count,$freshNote)}
     if($packet.status -eq 'partial'){$State.loginNeeded=@($State.failedMails|Where-Object{(Test-BridgeLoginRequiredCode ([string]$_.code))}).Count-gt0}
