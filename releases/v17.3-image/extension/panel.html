@@ -1,0 +1,107 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<title>EX메일</title>
+<style>
+  *{box-sizing:border-box;font-family:'Malgun Gothic','맑은 고딕',system-ui,sans-serif}
+  html,body{height:100%;margin:0}
+  body{display:flex;flex-direction:column;background:#fff;color:#1d2433;font-size:13px}
+  header{display:flex;align-items:center;gap:8px;padding:11px 14px;border-bottom:1px solid #e3e8ef;background:#f5f8fc}
+  header b{font-size:15px}
+  header .role{flex:1;color:#667085;font-size:12px}
+  button{font-size:13px;border:1px solid #c3ccda;background:#fff;color:#1d2433;border-radius:7px;padding:6px 10px;cursor:pointer}
+  button:hover{background:#eef3fa}
+  button.primary{background:#0b5cad;border-color:#0b5cad;color:#fff;font-weight:600}
+  button.primary:hover{background:#094b8c}
+  button.link{border:0;background:none;color:#0b5cad;padding:0;text-decoration:underline}
+  button:disabled{opacity:.5;cursor:default}
+  input[type=text],input[type=password],input[type=number],input[type=search]{border:1px solid #c3ccda;border-radius:7px;padding:7px 9px;font-size:13px;width:100%}
+  .status{padding:9px 14px;border-bottom:1px solid #eef1f5;white-space:pre-wrap;line-height:1.5}
+  .status .sub{color:#667085;font-size:12px}
+  .status.busy::before{content:'';display:inline-block;width:10px;height:10px;margin-right:7px;border:2px solid #0b5cad;border-right-color:transparent;border-radius:50%;animation:spin .8s linear infinite;vertical-align:-1px}
+  @keyframes spin{to{transform:rotate(360deg)}}
+  .note{padding:8px 14px;border-bottom:1px solid #eef1f5;white-space:pre-wrap;color:#067647;background:#f0faf4}
+  .note.error{color:#b42318;background:#fef3f2}
+  .box{padding:10px 14px;border-bottom:1px solid #eef1f5;background:#fffbeb;line-height:1.6}
+  .box button{margin-top:6px}
+  .actions{display:flex;gap:6px;align-items:center;padding:8px 14px;border-bottom:1px solid #eef1f5}
+  .actions input{width:64px}
+  .actions .grow{flex:1}
+  form.login{padding:10px 14px;border-bottom:1px solid #eef1f5;background:#f8fafc;display:grid;gap:7px}
+  form.login p{margin:0;color:#667085;font-size:12px;line-height:1.5}
+  .tools{display:flex;gap:6px;padding:8px 14px;flex-wrap:wrap;border-bottom:1px solid #eef1f5}
+  .tools input{flex:1 1 100%}
+  .chip[aria-pressed="true"]{background:#e0ecfa;border-color:#0b5cad;color:#0b5cad;font-weight:600}
+  .list{flex:1;overflow:auto;min-height:80px}
+  .mail{display:flex;gap:8px;padding:9px 14px;border-bottom:1px solid #f0f2f5;cursor:pointer;align-items:flex-start}
+  .mail:hover{background:#f7f9fc}
+  .mail input{margin-top:3px}
+  .mail .s{font-weight:600;overflow:hidden;text-overflow:ellipsis;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical}
+  .mail .m{color:#667085;font-size:12px;margin-top:2px}
+  .mail .p{color:#344054;font-size:12.5px;margin-top:6px;white-space:pre-wrap;display:none;max-height:260px;overflow:auto;background:#f8fafc;border-radius:6px;padding:8px;line-height:1.55;cursor:text}
+  .mail.preview .p{display:block}
+  .empty{padding:24px 14px;color:#667085;text-align:center;line-height:1.6}
+  footer{display:flex;gap:8px;align-items:center;padding:10px 14px;border-top:1px solid #e3e8ef;background:#f5f8fc}
+  footer span{flex:1;color:#4a5568}
+  .hint{padding:6px 14px 10px;color:#667085;font-size:12px;background:#f5f8fc;line-height:1.5}
+  dl{display:grid;grid-template-columns:96px 1fr;gap:8px 10px;margin:0;padding:12px 14px}
+  dt{color:#667085}
+  dd{margin:0;line-height:1.5}
+  [hidden]{display:none!important}
+</style>
+</head>
+<body>
+<header>
+  <b>EX메일</b><span class="role" id="role"></span>
+  <button id="settings" type="button" title="설정">설정</button>
+  <button id="close" type="button" aria-label="닫기" hidden>✕</button>
+</header>
+<div class="status" id="status">확인 중…</div>
+<div class="note" id="note" hidden></div>
+
+<div class="box" id="setup" hidden><span id="setup-text"></span><br><button id="open-app" type="button">EX메일 앱 화면 열기</button></div>
+<div class="box" id="register" hidden>
+  지금 보던 사이트(<b id="register-origin"></b>)에서 외부메일을 쓰려면 버튼을 달아 주세요.<br>
+  <button class="primary" id="register-go" type="button">이 사이트에 ✉ 외부메일 버튼 달기</button>
+</div>
+
+<section id="internal" hidden style="display:flex;flex-direction:column;flex:1;min-height:0">
+  <div class="actions">
+    <button class="primary" id="refresh" type="button">새로 불러오기</button>
+    <input id="count" type="number" min="1" max="1000" title="불러올 메일 수" aria-label="불러올 메일 수">
+    <span>건</span><span class="grow"></span>
+    <button id="login-toggle" type="button">로그인</button>
+  </div>
+  <form class="login" id="login" hidden autocomplete="off">
+    <p>외부 PC의 Edge에 웹메일이 이미 로그인돼 있으면 로그인 없이 <b>새로 불러오기</b>만 누르면 됩니다. 여기서 로그인하면 외부 PC에서 웹메일 창이 열리고, 생체 인증이 필요하면 외부 PC에서 마쳐야 합니다.</p>
+    <input id="user" type="text" placeholder="웹메일 아이디" autocomplete="off" spellcheck="false">
+    <input id="pass" type="password" placeholder="비밀번호" autocomplete="off">
+    <p>아이디와 비밀번호는 저장하지 않습니다. 이 PC의 EX메일 앱이 외부 PC만 풀 수 있게 잠가 자료교환으로 보냅니다.</p>
+    <button class="primary" id="login-go" type="submit">로그인하고 불러오기</button>
+  </form>
+  <div class="tools">
+    <input id="search" type="search" placeholder="제목·보낸사람·본문 검색">
+    <button class="chip" data-view="all" type="button">전체</button>
+    <button class="chip" data-view="today" type="button">오늘</button>
+    <button class="chip" data-view="yesterday" type="button">어제</button>
+    <button class="chip" data-view="week" type="button">최근 7일</button>
+  </div>
+  <div class="list" id="list"></div>
+  <footer><span id="selected">선택 0건</span><button id="copy" type="button">복사</button><button class="primary" id="insert" type="button">로디 입력창에 넣기</button></footer>
+  <div class="hint" id="hint"></div>
+</section>
+
+<section id="external" hidden>
+  <dl>
+    <dt>이 PC</dt><dd>외부 PC입니다. 내부 PC가 요청하면 이 브라우저의 웹메일 탭에서 메일을 읽어 자료교환으로 보냅니다.</dd>
+    <dt>웹메일 탭</dt><dd><span id="ext-tab"></span><br><button id="open-webmail" type="button">웹메일 열기</button></dd>
+    <dt>미리 보내기</dt><dd><label><input id="sync-enabled" type="checkbox"> PC를 쓰지 않는 동안 새 메일을 내부 PC로 미리 보내기</label><br><span id="ext-sync" style="color:#667085"></span></dd>
+    <dt>마지막 처리</dt><dd id="ext-last"></dd>
+  </dl>
+  <div class="hint">주기·미사용 시간 같은 세부 값은 <b>설정</b>에서 바꿉니다.</div>
+</section>
+<script src="mail-context.js"></script>
+<script src="panel.js"></script>
+</body>
+</html>

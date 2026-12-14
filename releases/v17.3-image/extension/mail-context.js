@@ -4,13 +4,26 @@
   'use strict';
   const DEFAULT_QUESTION = '아래 메일을 요약해줘.';
   const MAX_COUNT = 20;
+  // 로디에는 자체 "/메일"(내부 메일) 기능이 있어 겹치지 않는 말을 씁니다. 설정 화면에서 바꿀 수 있습니다.
+  const DEFAULT_COMMANDS = ['/외부메일', '/ex'];
 
-  // "/메일 오늘 온 메일 요약해줘", "/메일 3건 @김과장 회신 초안", "/메일 새로 #예산"
-  function parseMailCommand(text) {
+  function normalizeCommands(list) {
+    const out = [];
+    for (const item of Array.isArray(list) ? list : []) {
+      const word = String(item || '').trim();
+      if (word.length >= 2 && word.length <= 20 && !/\s/.test(word) && !out.includes(word)) out.push(word);
+    }
+    return out.length ? out.slice(0, 5) : DEFAULT_COMMANDS.slice();
+  }
+
+  // "/외부메일 오늘 온 메일 요약해줘", "/외부메일 3건 @김과장 회신 초안", "/ex 새로 #예산"
+  function parseMailCommand(text, commands) {
     const raw = String(text || '').replace(/\u00a0/g, ' ').trim();
-    const head = raw.match(/^\/(메일|mail)(?=\s|$)/i);
-    if (!head) return null;
-    let rest = raw.slice(head[0].length);
+    const lower = raw.toLowerCase();
+    const name = normalizeCommands(commands).sort((a, b) => b.length - a.length)
+      .find(word => lower.startsWith(word.toLowerCase()) && (raw.length === word.length || /\s/.test(raw[word.length])));
+    if (!name) return null;
+    let rest = raw.slice(name.length);
     const filters = { count: 0, days: 0, dayOffset: null, sender: '', keyword: '', refresh: false };
     const take = (pattern, apply) => {
       rest = rest.replace(pattern, (...m) => { apply(m); return ' '; });
@@ -129,7 +142,7 @@
     return intro + '\n\n' + blocks.join('\n\n');
   }
 
-  const api = { parseMailCommand, parseMailDate, matchMail, filterMails, cleanBody, buildPrompt, DEFAULT_QUESTION, MAX_COUNT };
+  const api = { parseMailCommand, normalizeCommands, DEFAULT_COMMANDS, parseMailDate, matchMail, filterMails, cleanBody, buildPrompt, DEFAULT_QUESTION, MAX_COUNT };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else root.ExMailContext = api;
 })(typeof globalThis !== 'undefined' ? globalThis : this);

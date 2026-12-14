@@ -479,6 +479,49 @@ try{
  $app.external.active=@{requestId='x'}
  $reply=& $poll '{"version":"1.0.0","mailTab":{"present":true,"mainframe":true}}'
  Check ($reply.fast -eq $true -and $reply.sync.enabled -eq $false -and -not $app.external.sync.enabled) 'poll without sync settings (old extension) means off; fast while collecting'
+
+ # ---- 확장프로그램 화면용 상태·로그인 주소 ----
+ $call={param($target,$method,$path,$bodyText)
+  $stream=New-Object IO.MemoryStream
+  Handle-ExtensionBridgeRequest $stream (New-Object IO.StringReader($bodyText)) $method $path @{'x-exmail-extension'='1';'content-type'='application/json';'content-length'=[string]$bodyText.Length} $target
+  $parts=[Text.Encoding]::UTF8.GetString($stream.ToArray()) -split "`r`n`r`n",2
+  return @{head=$parts[0];body=($parts[1]|ConvertFrom-Json)}
+ }
+ $reply=& $call $app 'GET' '/api/ext/state' ''
+ Check ($reply.body.role -ceq 'External' -and $reply.body.busy -eq $true -and $reply.body.setupActive -eq $false -and $null -ne $reply.body.sync -and $reply.body.mailTab -is [bool]) 'external state for the extension screen'
+ $reply=& $call $app 'POST' '/api/ext/login' '{"userName":"u","password":"p"}'
+ Check ($reply.head -match ' 400 ' -and $reply.body.error -ceq 'ROLE_NOT_INTERNAL') 'login is refused on the external PC'
+
+ $loginDir=Join-Path $root 'LoginInternal';New-Item -ItemType Directory -Force -Path (Join-Path $loginDir 'outbox')|Out-Null
+ $inner=InternalState;$inner.attachmentDataDirectory=$loginDir
+ $inApp=@{role='Internal';internal=$inner;stateDir=$loginDir;setupActive=$false}
+ $reply=& $call $inApp 'GET' '/api/ext/state' ''
+ Check ($reply.body.role -ceq 'Internal' -and $reply.body.keyReady -eq $false -and $reply.body.busy -eq $false -and $reply.body.count -eq 0 -and $reply.body.listId -is [string]) 'internal state before the first connection'
+ $reply=& $call $inApp 'POST' '/api/ext/login' '{"userName":"u","password":"p"}'
+ Check ($reply.body.error -ceq 'EXTERNAL_KEY_NOT_READY' -and -not $inner.busy -and @(Get-ChildItem (Join-Path $loginDir 'outbox')).Count -eq 0) 'login before the connection key is refused without writing a request'
+ Set-InternalPublicKey $inner $extPublic
+ foreach($bad in @('{"userName":"u","password":""}','{"userName":"","password":"p"}','{"userName":"u"}','{"userName":"u","password":12345}',('{"userName":"u","password":"'+('p'*257)+'"}'))){
+  $reply=& $call $inApp 'POST' '/api/ext/login' $bad
+  Check ($reply.body.error -ceq 'CREDENTIAL_INVALID' -and -not $inner.busy) "bad login input refused ($($bad.Substring(0,[Math]::Min(34,$bad.Length))))"
+ }
+ $inApp.setupActive=$true
+ $reply=& $call $inApp 'POST' '/api/ext/login' '{"userName":"u","password":"p"}'
+ Check ($reply.body.error -ceq 'SETUP_IN_PROGRESS') 'login is refused during setup'
+ $inApp.setupActive=$false
+ $secret='Pw-'+[Guid]::NewGuid().ToString('N')
+ $reply=& $call $inApp 'POST' '/api/ext/login' ('{"userName":"tester01","password":"'+$secret+'","count":7}')
+ $written=@(Get-ChildItem (Join-Path $loginDir 'outbox') -Filter 'MailTransfer-Request-*.txt')
+ $wire=if($written.Count -eq 1){Get-Content -Raw -LiteralPath $written[0].FullName}else{''}
+ $packet=if($wire){$wire|ConvertFrom-Json}else{$null}
+ Check ($reply.body.ok -eq $true -and $written.Count -eq 1 -and $packet.kind -ceq 'mail-request' -and $packet.count -eq 7 -and $null -ne $packet.sealedCredential -and -not $wire.Contains($secret) -and -not $wire.Contains('tester01')) 'login from the extension writes one sealed request (no plain credential)'
+ $opened=Unprotect-BridgeCredential $extKey $packet.sealedCredential ([string]$packet.requestId)
+ Check ($opened.UserName -ceq 'tester01' -and $opened.GetNetworkCredential().Password -ceq $secret) 'the external key opens the sealed login'
+ $reply=& $call $inApp 'GET' '/api/ext/state' ''
+ Check ($reply.body.busy -eq $true -and $reply.body.keyReady -eq $true -and $reply.body.lastCount -eq 7 -and -not ($reply.body|ConvertTo-Json -Depth 6).Contains($secret)) 'state shows the request in progress and never echoes the password'
+ $reply=& $call $inApp 'POST' '/api/ext/login' '{"userName":"u","password":"p"}'
+ Check ($reply.body.error -ceq 'REQUEST_ALREADY_PENDING') 'a second login while one is pending is refused'
+ $reply=& $call $inApp 'GET' '/api/ext/mails' ''
+ Check ($reply.body.role -ceq 'Internal' -and $reply.body.busy -eq $true -and $null -ne $reply.body.listId -and @($reply.body.mails).Count -eq 0) 'mail list reply carries the state'
 }finally{
  $extKey.Dispose();$otherKey.Dispose()
  Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue

@@ -61,10 +61,14 @@ const RODI = `<!doctype html><html><head><meta charset="utf-8"><title>로디</ti
 <div id="ce" contenteditable="true" style="width:600px;height:80px;border:1px solid #999"></div>
 <script>
 window.sent = [];
+window.sentWhileComposing = [];
 for (const el of [document.getElementById('q'), document.getElementById('ce')]) {
   el.addEventListener('keydown', event => {
     if (event.key === 'Enter' && !event.shiftKey) { event.preventDefault(); window.sent.push(el.value ?? el.innerText); }
+    // 한글 조합을 확인하지 않고 보내는 채팅 화면 흉내
+    if (event.keyCode === 229 && event.code === 'Enter') window.sentWhileComposing.push(el.value ?? el.innerText);
   });
+  el.addEventListener('keyup', event => { if (event.key === 'Enter' && window.sendOnKeyup) window.sent.push('keyup'); });
 }
 </script></body></html>`;
 
@@ -84,7 +88,12 @@ function startWebmail(certDir) {
   return new Promise(resolve => server.listen(0, '127.0.0.1', () => resolve(server)));
 }
 function startRodi() {
-  const server = http.createServer((req, res) => { res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }); res.end(RODI); });
+  const server = http.createServer((req, res) => {
+    const headers = { 'Content-Type': 'text/html; charset=utf-8' };
+    // 프레임을 금지하는 사이트 흉내
+    if (req.url.startsWith('/strict')) headers['Content-Security-Policy'] = "default-src 'self' 'unsafe-inline'; frame-src 'none'; child-src 'none'";
+    res.writeHead(200, headers); res.end(RODI);
+  });
   return new Promise(resolve => server.listen(0, '127.0.0.1', () => resolve(server)));
 }
 
@@ -234,6 +243,7 @@ async function appRequest(pathname, headers) {
     assert.strictEqual((await appRequest('/api/ext/mails', { 'X-EXMail-Extension': '1', Origin: 'chrome-extension://abcdefghijklmnopabcdefghijklmnop' })).status, 403);
     ok('app rejects requests without the extension header or from other origins');
 
+    const extensionId = new URL(worker.url()).host;
     const setup = await worker.evaluate(async origin => {
       await chrome.storage.local.set({ rodiOrigins: [origin] });
       return syncRodiScripts();
@@ -242,38 +252,197 @@ async function appRequest(pathname, headers) {
     const rodiPage = await context.newPage();
     await rodiPage.goto(rodiOrigin + '/');
     await rodiPage.waitForSelector('#exmail-rodi-host', { state: 'attached', timeout: 10000 });
-    ok('rodi panel injected only on the configured address');
+    ok('rodi button injected only on the configured address');
+    const waitPrompt = async (page, selector, marker) => {
+      try {
+        await page.waitForFunction(([sel, text]) => {
+          const el = document.querySelector(sel);
+          return (el.value !== undefined ? el.value : el.innerText).includes(text);
+        }, [selector, marker], { timeout: 20000 });
+      } catch (error) {
+        // 실패 원인을 바로 볼 수 있게 입력창과 확장프로그램 화면의 안내 문구를 남깁니다.
+        const input = await page.evaluate(sel => { const el = document.querySelector(sel); return el.value !== undefined ? el.value : el.innerText; }, selector);
+        const notes = [];
+        for (const frame of context.pages().flatMap(p => p.frames())) {
+          if (frame.url().includes('/panel.html')) notes.push(await frame.evaluate(() => document.getElementById('status').textContent + ' | ' + document.getElementById('note').textContent).catch(() => '?'));
+        }
+        throw new Error(`prompt "${marker}" not inserted into ${selector}. input=${JSON.stringify(input.slice(0, 200))} sent=${JSON.stringify(await page.evaluate(() => window.sent))} panel=${JSON.stringify(notes)}`);
+      }
+    };
 
+    // 로디 자체 명령과 겹치는 "/메일"은 건드리지 않고 그대로 로디로 보냅니다.
     await rodiPage.fill('#q', '/메일 오늘 온 메일 요약해줘');
     await rodiPage.press('#q', 'Enter');
-    await rodiPage.waitForFunction(() => document.getElementById('q').value.includes('[참고: 외부메일'), null, { timeout: 15000 });
+    assert.deepStrictEqual(await rodiPage.evaluate(() => window.sent), ['/메일 오늘 온 메일 요약해줘']);
+    await rodiPage.evaluate(() => { window.sent.length = 0; });
+    ok('"/메일" is left to the host page (no collision with its own mail command)');
+
+    await rodiPage.fill('#q', '/외부메일 오늘 온 메일 요약해줘');
+    await rodiPage.press('#q', 'Enter');
+    await waitPrompt(rodiPage, '#q', '[참고: 외부메일');
     const prompt = await rodiPage.inputValue('#q');
     assert.ok(prompt.startsWith('오늘 온 메일 요약해줘\n\n[참고: 외부메일 1건'), prompt);
     assert.ok(prompt.includes('제목: 오늘 예산 메일') && prompt.includes('첨부: 예산.xlsx') && prompt.includes('예산안 검토'));
     assert.ok(!prompt.includes('이전 메일') && !prompt.includes('어제 공지'));
     assert.deepStrictEqual(await rodiPage.evaluate(() => window.sent), []);
-    ok('"/메일 오늘" fills today\'s mail into the textarea without sending');
-    await rodiPage.screenshot({ path: path.join(tmp, 'rodi-panel.png') });
+    ok('"/외부메일 오늘" fills today\'s mail into the textarea without sending');
+
+    // 서랍 안의 화면은 확장프로그램의 것(다른 출처)이고, 받은 메일 목록을 보여 줍니다.
+    const drawerFrame = rodiPage.frames().find(frame => frame.url().startsWith(`chrome-extension://${extensionId}/panel.html`));
+    assert.ok(drawerFrame, 'panel frame inside the page');
+    await drawerFrame.waitForFunction(() => document.querySelectorAll('#list .mail').length === 2);
+    assert.strictEqual(await drawerFrame.evaluate(() => document.getElementById('role').textContent), '내부 PC');
+    assert.strictEqual(await rodiPage.evaluate(() => document.querySelectorAll('iframe').length), 0);
+    ok('panel runs as an extension frame the page cannot reach (closed shadow root, other origin)');
 
     await rodiPage.click('#ce');
-    await rodiPage.keyboard.type('/메일 2건 회신 초안 써줘');
+    await rodiPage.keyboard.type('/ex 2건 회신 초안 써줘');
     await rodiPage.keyboard.press('Enter');
-    await rodiPage.waitForFunction(() => document.getElementById('ce').innerText.includes('[참고: 외부메일 2건'), null, { timeout: 15000 });
+    await waitPrompt(rodiPage, '#ce', '[참고: 외부메일 2건');
     const edited = await rodiPage.evaluate(() => document.getElementById('ce').innerText);
     assert.ok(edited.startsWith('회신 초안 써줘'), edited);
     assert.deepStrictEqual(await rodiPage.evaluate(() => window.sent), []);
-    ok('contenteditable editor gets 2 mails');
+    ok('contenteditable editor gets 2 mails with the short command');
+
+    // 한글 조합 중 Enter(keyCode 229): 조합을 무시하고 보내는 화면에서도 명령이 로디로 새지 않습니다.
+    await rodiPage.fill('#q', '/외부메일 어제 온 메일 정리해줘');
+    await rodiPage.evaluate(() => {
+      const el = document.getElementById('q');
+      el.focus();
+      el.dispatchEvent(new KeyboardEvent('keydown', { key: 'Process', code: 'Enter', keyCode: 229, isComposing: true, bubbles: true, cancelable: true }));
+      el.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, bubbles: true, cancelable: true }));
+      el.dispatchEvent(new KeyboardEvent('keyup', { key: 'Enter', code: 'Enter', keyCode: 13, bubbles: true, cancelable: true }));
+    });
+    await waitPrompt(rodiPage, '#q', '제목: 어제 공지');
+    assert.deepStrictEqual(await rodiPage.evaluate(() => window.sent), []);
+    assert.deepStrictEqual(await rodiPage.evaluate(() => window.sentWhileComposing), []);
+    ok('Enter during Korean composition is intercepted too');
 
     await rodiPage.fill('#q', '그냥 질문');
     await rodiPage.press('#q', 'Enter');
     assert.deepStrictEqual(await rodiPage.evaluate(() => window.sent), ['그냥 질문']);
     ok('normal chat messages are not intercepted');
+    await rodiPage.evaluate(() => { window.sent.length = 0; });
 
-    const refresh = await worker.evaluate(() => handleRodiMessage({ type: 'rodi-refresh' }));
-    assert.strictEqual(refresh.ok, true);
-    const busy = await worker.evaluate(() => handleRodiMessage({ type: 'rodi-mails' }));
-    assert.strictEqual(busy.data.busy, true);
-    ok('refresh submits a collection request to the internal app');
+    // 프레임을 막는 사이트(CSP): 서랍이 안 뜨면 별도 창으로 열어 같은 일을 합니다.
+    const strictPage = await context.newPage();
+    await strictPage.goto(rodiOrigin + '/strict');
+    await strictPage.waitForSelector('#exmail-rodi-host', { state: 'attached', timeout: 10000 });
+    await strictPage.fill('#q', '/외부메일 오늘 온 메일 요약해줘');
+    await strictPage.press('#q', 'Enter');
+    await waitPrompt(strictPage, '#q', '[참고: 외부메일 1건');
+    const viaWindow = context.pages().some(page => page.url().startsWith(`chrome-extension://${extensionId}/panel.html?`));
+    console.log('strict CSP page - panel shown as ' + (viaWindow ? 'separate window (frame blocked)' : 'in-page frame (extension frames are exempt)'));
+    assert.deepStrictEqual(await strictPage.evaluate(() => window.sent), []);
+    ok('command works on a site whose policy forbids frames');
+    await strictPage.close();
+    for (const page of context.pages()) if (page.url().includes('/panel.html?')) await page.close();
+
+    // ---------- 확장프로그램 화면(별도 창): 메일 보기, 골라 넣기, 불러오기, 로그인 ----------
+    const rodiTabId = await worker.evaluate(async origin => (await chrome.tabs.query({ url: origin + '/*' }))[0].id, rodiOrigin);
+    const panel = await context.newPage();
+    await panel.setViewportSize({ width: 450, height: 760 });
+    await panel.goto(`chrome-extension://${extensionId}/panel.html?tab=${rodiTabId}&origin=${encodeURIComponent(rodiOrigin)}`);
+    await panel.waitForFunction(() => document.querySelectorAll('#list .mail').length === 2);
+    assert.ok((await panel.textContent('#status')).includes('2건'));
+    assert.strictEqual(await panel.isHidden('#register'), true);
+    await panel.click('#list .mail >> nth=1');
+    assert.ok((await panel.textContent('#list .mail.preview .p')).includes('어제 공지 본문'));
+    ok('extension screen lists received mail and shows a mail body');
+    await panel.check('#list .mail >> nth=1 >> input');
+    await rodiPage.fill('#q', '이 메일에 답장 써줘');
+    await panel.click('#insert');
+    await waitPrompt(rodiPage, '#q', '제목: 어제 공지');
+    assert.ok((await rodiPage.inputValue('#q')).startsWith('이 메일에 답장 써줘\n\n[참고: 외부메일 1건'));
+    assert.ok((await panel.textContent('#note')).includes('1건'));
+    ok('mail picked in the extension screen is put into the chat input, keeping the typed question');
+    await panel.screenshot({ path: path.join(tmp, 'rodi-panel.png') });
+
+    // 등록하지 않은 사이트에서 아이콘을 눌렀을 때: 한 번에 등록하도록 안내
+    const other = await startRodi();
+    const otherOrigin = `http://127.0.0.1:${other.address().port}`;
+    const otherPage = await context.newPage();
+    await otherPage.goto(otherOrigin + '/');
+    await sleep(500);
+    assert.strictEqual(await otherPage.$('#exmail-rodi-host'), null);
+    const otherTabId = await worker.evaluate(async origin => (await chrome.tabs.query({ url: origin + '/*' }))[0].id, otherOrigin);
+    const panel2 = await context.newPage();
+    await panel2.goto(`chrome-extension://${extensionId}/panel.html?tab=${otherTabId}&origin=${encodeURIComponent(otherOrigin)}`);
+    await panel2.waitForFunction(() => !document.getElementById('register').hidden);
+    assert.strictEqual(await panel2.textContent('#register-origin'), otherOrigin);
+    const registered = await panel2.evaluate(([origin, tabId]) => new Promise(resolve => chrome.runtime.sendMessage({ type: 'register-origin', origin, tabId }, resolve)), [otherOrigin, otherTabId]);
+    assert.strictEqual(registered.ok, true, JSON.stringify(registered));
+    await otherPage.waitForSelector('#exmail-rodi-host', { state: 'attached', timeout: 10000 });
+    await panel2.waitForFunction(() => document.getElementById('register').hidden);
+    ok('an unregistered site can be registered from the extension screen; button appears without reload');
+    await panel2.close(); await otherPage.close(); other.close();
+
+    // 서랍을 띄울 수 없는 경우의 대체 경로: 로디 화면이 요청하면 별도 창이 열려 명령을 처리합니다.
+    await rodiPage.fill('#q', '');
+    await rodiPage.click('#q');
+    const windowOpened = context.waitForEvent('page', { timeout: 15000 });
+    await worker.evaluate(async tabId => {
+      await chrome.scripting.executeScript({ target: { tabId }, func: () => chrome.runtime.sendMessage({ type: 'open-window', command: '/외부메일 오늘 온 메일 요약해줘' }) });
+    }, rodiTabId);
+    const windowPage = await windowOpened;
+    assert.ok(windowPage.url().startsWith(`chrome-extension://${extensionId}/panel.html?tab=${rodiTabId}`), windowPage.url());
+    await waitPrompt(rodiPage, '#q', '제목: 오늘 예산 메일');
+    ok('fallback: the extension screen opens as its own window and still fills the chat input');
+    await windowPage.close();
+
+    // 웹페이지에 넣은 스크립트는 메일 목록이나 로그인 요청을 직접 할 수 없습니다.
+    const refused = await worker.evaluate(async tabId => {
+      const [run] = await chrome.scripting.executeScript({ target: { tabId }, func: () => Promise.all(['rodi-mails', 'app-login', 'app-state'].map(type => new Promise(resolve => chrome.runtime.sendMessage({ type, userName: 'a', password: 'b' }, resolve)))) });
+      return run.result;
+    }, rodiTabId);
+    assert.deepStrictEqual(refused.map(reply => reply && reply.error), ['SENDER_NOT_ALLOWED', 'SENDER_NOT_ALLOWED', 'SENDER_NOT_ALLOWED']);
+    ok('scripts placed in the web page cannot ask for the mail list or send a login');
+
+    await panel.fill('#count', '7');
+    await panel.click('#refresh');
+    await panel.waitForFunction(() => document.getElementById('status').classList.contains('busy') && document.getElementById('refresh').disabled);
+    const outbox = path.join(bridge.stateDir, 'outbox');
+    const readRequests = async () => {
+      // 화면이 '진행 중'으로 바뀐 직후에는 앱이 아직 요청 파일을 쓰는 중일 수 있습니다.
+      for (let i = 0; i < 100; i++) {
+        const names = fs.existsSync(outbox) ? fs.readdirSync(outbox).filter(name => /^MailTransfer-Request-/.test(name)) : [];
+        if (names.length) { await sleep(200); return names.map(name => JSON.parse(fs.readFileSync(path.join(outbox, name), 'utf8').replace(/^\uFEFF/, ''))); }
+        await sleep(100);
+      }
+      return [];
+    };
+    let requests = await readRequests();
+    assert.strictEqual(requests.length, 1);
+    assert.strictEqual(requests[0].kind, 'mail-request');
+    assert.strictEqual(requests[0].count, 7);
+    assert.strictEqual(requests[0].sealedCredential, undefined);
+    ok('"새로 불러오기" in the extension screen submits a collection request with the chosen count');
+    await panel.close();
+    await bridge.stop();
+    fs.rmSync(path.join(internalRoot, 'stop'), { force: true });
+    fs.rmSync(outbox, { recursive: true, force: true });
+
+    bridge = await startBridge('Internal', internalRoot);
+    const loginPanel = await context.newPage();
+    await loginPanel.goto(`chrome-extension://${extensionId}/panel.html`);
+    await loginPanel.waitForFunction(() => document.querySelectorAll('#list .mail').length === 2);
+    assert.strictEqual(await loginPanel.isHidden('#login'), true);
+    await loginPanel.click('#login-toggle');
+    await loginPanel.fill('#user', '홍길동id');
+    await loginPanel.fill('#pass', 'p@ss 한글!');
+    await loginPanel.click('#login-go');
+    await loginPanel.waitForFunction(() => document.getElementById('status').classList.contains('busy'));
+    assert.strictEqual(await loginPanel.inputValue('#pass'), '');
+    requests = await readRequests();
+    assert.strictEqual(requests.length, 1);
+    assert.strictEqual(requests[0].kind, 'mail-request');
+    assert.ok(requests[0].sealedCredential && typeof requests[0].sealedCredential === 'object');
+    const wire = JSON.stringify(requests[0]);
+    assert.ok(!wire.includes('p@ss') && !wire.includes('홍길동id') && !wire.includes('\\ud64d'));
+    const stored = await worker.evaluate(async () => JSON.stringify([await chrome.storage.local.get(null), await chrome.storage.session.get(null)]));
+    assert.ok(!stored.includes('p@ss') && !stored.includes('홍길동'));
+    ok('login typed in the extension screen leaves the PC only sealed, and is not stored');
+    await loginPanel.close();
     fs.copyFileSync(path.join(tmp, 'rodi-panel.png'), path.join(ROOT, 'dist', '확장-로디패널-시험.png'));
   } finally {
     if (context) await context.close().catch(() => {});

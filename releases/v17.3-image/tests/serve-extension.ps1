@@ -8,7 +8,7 @@ $ProgramPath=$qaProgram;$StateRoot=$qaRoot;$Port=$qaPort;$Role=$qaRole
 $inbox=Join-Path $StateRoot 'inbox';[void][IO.Directory]::CreateDirectory($inbox)
 $app=@{role='';internal=$null;external=$null;stateDir='';stateRoot=$StateRoot;port=$Port;configurationFile=(Join-Path $StateRoot 'bridge-settings.json');setupActive=$false;setupJob=$null;setupResult=$null}
 Set-BridgeRole $app $Role $inbox
-if($Role -eq 'Internal'){$app.internal.publicXml='<RSAKeyValue>test</RSAKeyValue>';$app.internal.transferReady=$true}
+if($Role -eq 'Internal'){$qaKey=New-BridgeKey;$app.internal.publicXml=$qaKey.ToXmlString($false);$qaKey.Dispose();$app.internal.transferReady=$true}
 $page='<html>app</html>'
 $listener=New-Object Net.Sockets.TcpListener([Net.IPAddress]::Loopback,$Port)
 try{

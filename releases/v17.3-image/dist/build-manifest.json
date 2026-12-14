@@ -1,6 +1,6 @@
 {
   "base": "user supplied v17.2 HTML",
-  "revision": "v17.3-이미지자동전송6",
+  "revision": "v17.3-이미지자동전송7",
   "changed_program_files": [
     "Attachments.ps1",
     "Collector.ps1",
@@ -31,7 +31,7 @@
     "Collector.ps1": "5cd2a7e6d901b60cf85a70cca3efc604f9387725bff5dcc31538ad33ac24e9eb",
     "Common.ps1": "c6d5a59312536846b3fa9e4544f228eef6a9a30cc791c5796355cb2164137332",
     "Diagnose-MailTransfer.ps1": "3c4d04cbb864c1f802e29dcd2cbeb9362c5bceac2bd98c1926ece1328fca60ea",
-    "ExtensionProbe.ps1": "b3e4b11946c5933c7c23fb43bb1c2bf6b4927b9af4ed50e52cb23f1a1425ef59",
+    "ExtensionProbe.ps1": "3118c33dcd6d63027606efd9000ff852861c641951fdd9764016eb31b1d08bf9",
     "External-Worker.ps1": "6c9b13f7ef5630af329ec38342b12559ab25d7b51529c767b26ce98df266033f",
     "Image.Detector.cs": "5f94608ed8fd68dc4b82b6851af892f3a3b4c1d345017562300bb8dd2124bb6c",
     "Image.Flow.ps1": "e70e4dd3d1792b8744d836573c083dca030156f4b0bbdc1b00805c37a4d13fae",
@@ -45,7 +45,7 @@
     "Send-Packet.ps1": "9ca23fccfb7d5bb553f77cc5496b3bc6033a5539d755fe1a2ef8d8c97f78fd40",
     "Setup-Transfer.ps1": "d7b68522db051cee14d2d3a439fc74ebd1dbf23dcd570f84a772697a66346b93",
     "Setup.ps1": "f1c72a62c034e2903132da0dcf4326093718bcb278842b53d99d9b0a2ab3ae29",
-    "Start-Bridge.ps1": "b537ba71759d7ea10028e7e7fe4d87681df36eaa97677250be4ff648abe8029b",
+    "Start-Bridge.ps1": "ff78049af08fea48e3966a7641bee38d614177ad0f4f60b263a333dabdc7188b",
     "Start-External.ps1": "e4f330fb3520e1aeda4e4fb3da44dda220eb515d01be3dfbe80514eb4b1d5cf9",
     "Start-Internal.ps1": "47bd31c5a74278f1cc73ab37102e79d3b1a55521c6ae0e3586da56985642118a",
     "Start-Webmail.ps1": "58873eb52699ee44d70b7e94b053b33fbe6f51216a2da71f2486b95ec4083199",
@@ -57,8 +57,8 @@
     "Transfer.Image.ps1": "1365fcf6617906b66ac693ae2deb6d869cd819d269e8c069dc3d74f67047fca1",
     "Transfer.Startup.ps1": "ddfaf0b7a7b1ab4ac542ad798b96d659a45effa916f7ce12d2b7bc3914c2dba1",
     "Transfer.TestCore.ps1": "6fa342bbe525b4f9ccef48c1b23a4b953813acab86cb9285317de5df0716f867",
-    "app.html": "1e8098b2bf5d6945aea3147c063e0ccaf6805ef9b863f850a4ac14074dd104e6",
-    "사용방법.txt": "8140045dd38f61f7594ed6acb13b3b5fd94fb4d412086ec0278a74022fd7e164",
+    "app.html": "f570580d9cb3c01f5e4b75585d40d51a4d03ec24cb3d4d0931addbbce9518126",
+    "사용방법.txt": "3ccc6f900aff84dabeca4344e5d3f01d81c2609e18b44fe3d6bd486c56c9483a",
     "시작.bat": "4ebbdbc6e5cb8d8c794eabc107f0ada343c73f33de6d5d7d962fbb3fb2d1fc2e",
     "입력보호확인.bat": "6736331ee5185e91abc662b445c0cb5c80f1ae8956a0a2516620907af6c8eabc",
     "진단확인.bat": "cffff5d4479e7e808037fad10c38723fd97705ce9053ecd87a16a393ac79aa70"

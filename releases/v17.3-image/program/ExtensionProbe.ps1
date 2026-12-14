@@ -164,8 +164,31 @@ function Get-ExtensionMailList {
    attachments=@(foreach($attachment in @($mail.attachments)){if($null -ne $attachment -and $attachment.name){[string]$attachment.name}})
   })
  }
+ $reply=Get-ExtensionInternalState $State
+ $reply.mails=@($mails.ToArray())
+ return $reply
+}
+# 확장프로그램 화면이 몇 초마다 묻는 가벼운 상태(메일 본문 없음). listId가 바뀌면 그때 목록을 다시 받습니다.
+function Get-ExtensionInternalState {
+ param($State)
  return @{
-  role='Internal';status=[string]$State.status;busy=[bool]($State.busy -or $State.sending -or $State.connecting -or $State.connectionResetPending)
-  updatedAt=[string]$State.updatedAt;loginNeeded=[bool]$State.loginNeeded;mails=@($mails.ToArray())
+  role='Internal';status=[string]$State.status
+  busy=[bool]($State.busy -or $State.sending -or $State.connecting -or $State.connectionResetPending)
+  sending=[bool]$State.sending;updatedAt=[string]$State.updatedAt
+  loginNeeded=[bool]$State.loginNeeded;loginError=[string]$State.loginError;sessionReady=[bool]$State.sessionReady
+  keyReady=(-not [string]::IsNullOrEmpty([string]$State.publicXml))
+  configured=[bool]$State.configured;transferReady=[bool]$State.transferReady
+  count=@($State.mails).Count;failedCount=@($State.failedMails).Count;lastCount=[int]$State.lastCount
+  resultId=[string]$State.cacheRequestId
+  listId=([string]$State.cacheRequestId+'|'+[string]$State.orderTicks+'|'+[string]$State.updatedAt+'|'+@($State.mails).Count)
+ }
+}
+function Get-ExtensionExternalState {
+ param($State)
+ return @{
+  role='External';phase=[string]$State.phase;status=[string]$State.status;busy=[bool]($null -ne $State.active)
+  inputLocked=[bool]$State.inputLocked;transferReady=[bool]$State.transferReady
+  lastResult=[string]$State.lastResult;lastAt=[string]$State.lastAt
+  mailTab=[bool](Test-ExtensionProbeAvailable $State.stateDir);sync=(Get-ExternalSyncPublicState $State)
  }
 }

@@ -241,6 +241,21 @@ function Handle-ExtensionBridgeRequest {
   }elseif($route -ceq 'GET /api/ext/mails'){
    if($App.role -ne 'Internal'){throw 'ROLE_NOT_INTERNAL'}
    Write-ExtensionReply $Stream 200 (Get-ExtensionMailList $App.internal)
+  }elseif($route -ceq 'GET /api/ext/state'){
+   $state=if($App.role -eq 'Internal'){Get-ExtensionInternalState $App.internal}elseif($App.role -eq 'External'){Get-ExtensionExternalState $App.external}else{@{role=$null}}
+   $state.setupActive=[bool]$App.setupActive
+   Write-ExtensionReply $Stream 200 $state
+  }elseif($route -ceq 'POST /api/ext/login'){
+   # 확장프로그램 화면에서 입력한 로그인 정보. 앱 화면의 "로그인하고 불러오기"와 같은 경로로 보냅니다
+   # (외부 연결 키로 잠가 자료교환으로 전달, 이 PC에는 저장하지 않음).
+   if($App.role -ne 'Internal'){throw 'ROLE_NOT_INTERNAL'}
+   if($App.setupActive){throw 'SETUP_IN_PROGRESS'}
+   $data=$body|ConvertFrom-Json;$body=$null
+   try{
+    if($data.userName -isnot [string] -or $data.password -isnot [string] -or $data.userName.Length -lt 1 -or $data.userName.Length -gt 256 -or $data.password.Length -lt 1 -or $data.password.Length -gt 256){throw 'CREDENTIAL_INVALID'}
+    Submit-InternalBridgeRequest $App.internal 'login' $data.userName $data.password $App.stateDir '' (Get-BridgeCountSetting $data $App.internal.lastCount)
+   }finally{$data=$null}
+   Write-ExtensionReply $Stream 200 @{ok=$true}
   }elseif($route -ceq 'POST /api/ext/refresh'){
    if($App.role -ne 'Internal'){throw 'ROLE_NOT_INTERNAL'}
    if($App.setupActive){throw 'SETUP_IN_PROGRESS'}

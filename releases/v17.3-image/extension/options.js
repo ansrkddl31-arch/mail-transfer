@@ -1,5 +1,5 @@
 // EX메일 연결 · 설정 화면
-const DEFAULTS = { port: 8765, rodiOrigins: [], maxChars: 12000, defaultCount: 5, syncEnabled: false, syncInterval: 30, syncIdle: 3, syncCount: 20 };
+const DEFAULTS = { port: 8765, rodiOrigins: [], maxChars: 12000, defaultCount: 5, commands: ['/외부메일', '/ex'], syncEnabled: false, syncInterval: 30, syncIdle: 3, syncCount: 20 };
 const $ = id => document.getElementById(id);
 const ROLE = { Internal: '내부 PC', External: '외부 PC' };
 const ERRORS = {
@@ -48,6 +48,7 @@ async function load() {
   $('port').value = s.port;
   $('rodi-origins').value = (s.rodiOrigins || []).join('\n');
   $('default-count').value = s.defaultCount;
+  $('commands').value = (Array.isArray(s.commands) && s.commands.length ? s.commands : DEFAULTS.commands).join(', ');
   $('max-chars').value = s.maxChars;
   $('sync-enabled').checked = s.syncEnabled === true;
   $('sync-interval').value = s.syncInterval;
@@ -93,12 +94,15 @@ async function save() {
       const granted = await chrome.permissions.request({ origins: origins.map(origin => origin + '/*') });
       if (!granted) throw new Error('로디 주소 접근 권한을 허용해야 패널을 띄울 수 있습니다.');
     }
+    const commands = [...new Set($('commands').value.split(/[,\n]+/).map(word => word.trim()).filter(Boolean))];
+    if (commands.some(word => word.length < 2 || word.length > 20 || /\s/.test(word))) throw new Error('명령어는 띄어쓰기 없이 2~20자로 적어 주세요.');
+    if (commands.length > 5) throw new Error('명령어는 5개까지 쓸 수 있습니다.');
     const clamp = (id, low, high, fallback) => { const n = Math.round(Number($(id).value)); return n >= low && n <= high ? n : fallback; };
     const syncEnabled = $('sync-enabled').checked;
     const syncInterval = clamp('sync-interval', 5, 720, DEFAULTS.syncInterval);
     const syncIdle = clamp('sync-idle', 1, 120, DEFAULTS.syncIdle);
     const syncCount = clamp('sync-count', 1, 100, DEFAULTS.syncCount);
-    await chrome.storage.local.set({ port, rodiOrigins: origins, defaultCount, maxChars, syncEnabled, syncInterval, syncIdle, syncCount });
+    await chrome.storage.local.set({ port, rodiOrigins: origins, defaultCount, maxChars, commands: commands.length ? commands : DEFAULTS.commands, syncEnabled, syncInterval, syncIdle, syncCount });
     const reply = await chrome.runtime.sendMessage({ type: 'sync-rodi' });
     if (!reply || !reply.ok) throw new Error('로디 패널 등록 실패: ' + (reply && reply.error));
     $('saved').textContent = '저장했습니다. 로디 화면을 새로고침하세요.';

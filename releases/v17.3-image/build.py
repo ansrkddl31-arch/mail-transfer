@@ -6,7 +6,7 @@ ROOT = Path(__file__).resolve().parent
 DIST = ROOT / 'dist'
 DIST.mkdir(exist_ok=True)
 NAME = 'EX메일-익스플로러'
-REV = 'v17.3-이미지자동전송6'
+REV = 'v17.3-이미지자동전송7'
 template = (ROOT / 'installer/original-v17.2.html').read_text()
 original = json.loads(re.search(r'const FILES=(\{.*?\});', template)[1])
 files = {p.name: p.read_bytes() for p in sorted((ROOT / 'program').iterdir()) if p.is_file()}

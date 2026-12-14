@@ -1,10 +1,10 @@
 // EX메일 연결 · 서비스 워커
 // - 외부 PC: EX메일 앱(127.0.0.1)에 수집 작업이 있는지 묻고, 사용자의 웹메일 탭에서 실행해 결과를 돌려줍니다.
-// - 내부 PC: 로디 화면의 패널이 요청하면 EX메일 앱에서 받은 메일 목록을 가져옵니다.
+// - 내부 PC: 확장프로그램 화면(panel.html)의 요청을 EX메일 앱에 전달합니다(상태, 메일 목록, 불러오기, 로그인).
 importScripts('page-probe.generated.js');
 
 const VERSION = chrome.runtime.getManifest().version;
-const DEFAULTS = { port: 8765, rodiOrigins: [], maxChars: 12000, defaultCount: 5, syncEnabled: false, syncInterval: 30, syncIdle: 3, syncCount: 20 };
+const DEFAULTS = { port: 8765, rodiOrigins: [], maxChars: 12000, defaultCount: 5, commands: ['/외부메일', '/ex'], syncEnabled: false, syncInterval: 30, syncIdle: 3, syncCount: 20 };
 // 앱이 한 번에 받는 결과 크기 한도(32MB)보다 조금 작게 잡습니다.
 const RESULT_LIMIT = 32 * 1024 * 1024 - 4096;
 const PAGE_OPERATIONS = {
@@ -146,15 +146,54 @@ async function pollProbe() {
   return polling;
 }
 
-// ---------- 내부 PC: 로디 화면 ----------
-async function handleRodiMessage(message) {
-  if (message.type === 'rodi-hello') return { ok: true, data: await callApp('/api/ext/hello'), settings: await getSettings() };
+// ---------- 확장프로그램 화면(panel.html)의 요청 ----------
+// 메일 내용과 로그인 정보가 오가므로 확장프로그램 자신의 화면에서 온 요청만 받습니다(웹페이지에 넣은 스크립트는 제외).
+async function handlePanelMessage(message) {
+  const count = Number(message.count) > 0 ? Number(message.count) : undefined;
+  if (message.type === 'app-state') return { ok: true, data: await callApp('/api/ext/state') };
   if (message.type === 'rodi-mails') return { ok: true, data: await callApp('/api/ext/mails', { timeout: 20000 }) };
-  if (message.type === 'rodi-refresh') {
-    const count = Number(message.count) > 0 ? Number(message.count) : undefined;
-    return { ok: true, data: await callApp('/api/ext/refresh', { method: 'POST', body: count ? { count } : {} }) };
+  if (message.type === 'rodi-refresh') return { ok: true, data: await callApp('/api/ext/refresh', { method: 'POST', body: count ? { count } : {} }) };
+  if (message.type === 'app-login') {
+    // 로그인 정보는 저장하거나 기록하지 않고 이 PC의 앱(127.0.0.1)에만 넘깁니다.
+    const body = { userName: String(message.userName || ''), password: String(message.password || '') };
+    if (count) body.count = count;
+    return { ok: true, data: await callApp('/api/ext/login', { method: 'POST', body }) };
+  }
+  if (message.type === 'register-origin') {
+    const origin = httpOrigin(message.origin);
+    if (!origin || !(await chrome.permissions.contains({ origins: [origin + '/*'] }))) throw new Error('ORIGIN_NOT_ALLOWED');
+    const { rodiOrigins } = await getSettings();
+    if (!rodiOrigins.includes(origin)) await chrome.storage.local.set({ rodiOrigins: [...rodiOrigins, origin] });
+    const matches = await syncRodiScripts();
+    // 이미 열려 있는 그 탭에는 새로고침 없이 바로 넣습니다.
+    if (Number(message.tabId)) {
+      try { await chrome.scripting.executeScript({ target: { tabId: Number(message.tabId) }, files: ['mail-context.js', 'rodi.js'] }); } catch (_) {}
+    }
+    return { ok: true, data: { matches } };
   }
   throw new Error('MESSAGE_INVALID');
+}
+
+function httpOrigin(url) {
+  try { const u = new URL(url); return /^https?:$/.test(u.protocol) ? u.origin : ''; } catch (_) { return ''; }
+}
+
+// 확장프로그램 화면을 별도 창으로 엽니다(이미 열려 있으면 앞으로 가져옵니다).
+async function openPanelWindow({ tabId, origin, command }) {
+  const { panelWindow } = await chrome.storage.session.get('panelWindow');
+  if (panelWindow) {
+    try {
+      await chrome.windows.update(panelWindow, { focused: true });
+      chrome.runtime.sendMessage({ type: 'exmail-panel', to: 'window', tabId: tabId || null, origin: origin || '', command: command || '' }).catch(() => {});
+      return;
+    } catch (_) {}
+  }
+  const query = new URLSearchParams();
+  if (tabId) query.set('tab', String(tabId));
+  if (origin) query.set('origin', origin);
+  if (command) query.set('cmd', command);
+  const created = await chrome.windows.create({ url: chrome.runtime.getURL('panel.html') + '?' + query.toString(), type: 'popup', width: 450, height: 760 });
+  await chrome.storage.session.set({ panelWindow: created.id });
 }
 
 // 로디 주소는 설정 화면에서 사용자가 직접 넣고 권한을 허용한 곳에서만 패널을 띄웁니다.
@@ -189,8 +228,19 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     callApp('/api/ext/hello').then(data => sendResponse({ ok: true, data }), error => sendResponse({ ok: false, error: error.message }));
     return true;
   }
-  if (message.type.startsWith('rodi-')) {
-    handleRodiMessage(message).then(sendResponse, error => sendResponse({ ok: false, error: String(error && error.message || error) }));
+  if (message.type === 'open-window') {
+    // 로디 화면의 버튼·명령이 서랍을 띄우지 못했을 때(사이트 정책) 별도 창으로 엽니다.
+    if (!sender.tab) return false;
+    openPanelWindow({ tabId: sender.tab.id, origin: httpOrigin(sender.tab.url || sender.url), command: String(message.command || '').slice(0, 2000) })
+      .then(() => sendResponse({ ok: true }), error => sendResponse({ ok: false, error: String(error && error.message || error) }));
+    return true;
+  }
+  if (['app-state', 'app-login', 'rodi-mails', 'rodi-refresh', 'register-origin'].includes(message.type)) {
+    if (sender.id !== chrome.runtime.id || !String(sender.url || '').startsWith(chrome.runtime.getURL(''))) {
+      sendResponse({ ok: false, error: 'SENDER_NOT_ALLOWED' });
+      return false;
+    }
+    handlePanelMessage(message).then(sendResponse, error => sendResponse({ ok: false, error: String(error && error.message || error) }));
     return true;
   }
   return false;
@@ -205,4 +255,7 @@ chrome.runtime.onStartup.addListener(setup);
 chrome.alarms.onAlarm.addListener(alarm => { if (alarm.name === 'probe') pollProbe(); });
 chrome.permissions.onAdded.addListener(() => syncRodiScripts().catch(() => {}));
 chrome.permissions.onRemoved.addListener(() => syncRodiScripts().catch(() => {}));
-chrome.action.onClicked.addListener(() => chrome.runtime.openOptionsPage());
+// 도구 모음 아이콘: EX메일 화면을 엽니다. 보던 탭을 넘겨 그 사이트에 바로 버튼을 달 수 있게 합니다.
+chrome.action.onClicked.addListener(tab => {
+  openPanelWindow({ tabId: tab && tab.id, origin: httpOrigin(tab && tab.url) }).catch(() => chrome.runtime.openOptionsPage());
+});
